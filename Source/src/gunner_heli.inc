@@ -644,7 +644,7 @@ static int pax_think(int i, Bot *b, void *soldier, void *v, int team)
     gun_arc_tick(g, al, b, v, seat, t, have, err, 0, 0, 0);
     if (!g->scanPl) return 1;   // (out of reach, just found: the next one)
     int on = fabsf(err) * d < 5 && fabsf(perr) * d < 5;
-    if (on && t - g->seenAt > (ULONGLONG)(P->reaction * 1000) && (t % 1600) < 1100 && (H->frame & 3) != 3) { b->buttons |= BTN_FIRE; g->fireS += 1; }
+    if (on && t - g->seenAt > (ULONGLONG)(bot_skill(i)->reaction * 1000) && (t % 1600) < 1100 && (H->frame & 3) != 3) { b->buttons |= BTN_FIRE; g->fireS += 1; }
     unsigned hits = g_hitsBy[i] + g_vehHitsBy[i];
     if (g->yawM == PAX_FIELD && g->rowFlips < 3) {   // relative or absolute? A hit settles it
         if (hits != g->rowHits && g->fireS > 0) { g->rowFlips = 3; if (al) { al->known = 1; al->flip = g->flip; g_alDirty = 1; } H->log("paxaim: %s seat %d: a hit - its aim is %s", vehicle_name(v), seat, g->flip ? "absolute" : "relative to the vehicle"); }

@@ -105,6 +105,10 @@ static void live_snapshot(void)
         if (!live_valid_point(p)) continue;
         fprintf(f, "%s{\"id\":%d,\"team\":%d,\"name\":", count++ ? "," : "", i, FIELD(b->player, OFF_PLAYER_TEAM, int));
         live_string(f, (char *)b->player + OFF_PLAYER_NAME);
+        if (skills[i].identity) {
+            fputs(",\"style\":",f); live_string(f,styleName[skills[i].style]);
+            fprintf(f,",\"reactionMs\":%.0f,\"burstMs\":%d",bot_skill(i)->reaction*1000,bot_skill(i)->burstMs);
+        }
         fputs(",\"state\":", f); live_string(f, b->why);
         fputs(",\"vehicle\":", f); live_string(f, vehicle ? vehicle_name(vehicle) : NULL);
         fprintf(f, ",\"seat\":%d,\"flag\":%d,\"life\":%llu,\"p\":", seat, b->targetFlag,b->spawnAt); live_point(f, p);

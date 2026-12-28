@@ -24,7 +24,7 @@ static Player roster[]={{1,{0,0,0}},{1,{5,0,0}},{2,{0,0,24}},{2,{1,0,24}}};
 static void *g_players[]={roster,roster+1,roster+2,roster+3};
 static void output(const char *s,...){}
 static struct {int botCount; void *bots[2]; void (*log)(const char *,...);} host={2,{roster,roster+1},output},*H=&host;
-static struct {float coverHold;} profile={1.0f},*P=&profile;
+#include "bot_skill.inc"
 static Bot g_bot[MAX_BOTS];
 static Fight g_fight[MAX_BOTS];
 static int g_nav=1,g_navBuilding,g_playerCount=4;
@@ -127,14 +127,15 @@ static void peeking(void)
     float p[]={0,5,0};
     assert(!enter_cover(0,&b,&f,p,1000));
     p[1]=0; assert(enter_cover(0,&b,&f,p,1000));
-    assert(f.state==CS_COVER_HOLD && f.peekNext==2000 && b.buttons==BTN_CROUCH);
-    f.firedPeek=2150; f.peekEnd=3400; b.npts=2;
-    assert(!after_peek(0,&b,&f,roster,3200));
-    cover=-1; assert(after_peek(0,&b,&f,roster,3500) && f.firedPeek);
-    cover=1; assert(after_peek(0,&b,&f,roster,3600) && !f.firedPeek && !b.npts && f.relocateUntil>3600);
+    assert(f.state==CS_COVER_HOLD && f.peekNext==5000 && b.buttons==BTN_CROUCH);
+    f.firedPeek=5150; f.peekEnd=6400; b.npts=2;
+    assert(!after_peek(0,&b,&f,roster,6200));
+    cover=-1; assert(after_peek(0,&b,&f,roster,6500) && f.firedPeek);
+    cover=1; assert(after_peek(0,&b,&f,roster,6600) && !f.firedPeek && !b.npts && f.relocateUntil>6600);
 }
 int main(void)
 {
+    for (int j=0;j<MAX_BOTS;j++) skill_update(j,NULL,2,0);
     contacts(); pair(); reviving(); grenades(); peeking();
     puts("Sight memory, squad fire and movement, revive safety, throws and cover transitions passed");
     return 0;

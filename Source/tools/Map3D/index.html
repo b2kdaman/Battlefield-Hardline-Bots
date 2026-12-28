@@ -902,7 +902,9 @@ function renderLive(snapshot) {
         select.value = selectedLiveBot;
     }
     const tracked = bots.find(b => String(b.id) === selectedLiveBot);
-    $('liveStatus').textContent = tracked ? [tracked.state, tracked.outcome, tracked.vehicle, Number.isFinite(tracked.speed) ? tracked.speed.toFixed(1)+' m/s' : '', Number.isFinite(tracked.throttle) ? Math.round(tracked.throttle*100)+'% throttle' : '', tracked.queue ? 'queued · gap '+tracked.gap+' m' : '', Number.isInteger(tracked.flag) && tracked.flag >= 0 ? 'Flag ' + String.fromCharCode(65 + tracked.flag) : ''].filter(Boolean).join(' · ') :
+    $('liveStatus').textContent = tracked ? [tracked.state, tracked.style,
+        Number.isFinite(tracked.reactionMs) ? tracked.reactionMs + ' ms reaction' : '',
+        Number.isFinite(tracked.burstMs) ? tracked.burstMs + ' ms burst' : '', tracked.outcome, tracked.vehicle, Number.isFinite(tracked.speed) ? tracked.speed.toFixed(1)+' m/s' : '', Number.isFinite(tracked.throttle) ? Math.round(tracked.throttle*100)+'% throttle' : '', tracked.queue ? 'queued · gap '+tracked.gap+' m' : '', Number.isInteger(tracked.flag) && tracked.flag >= 0 ? 'Flag ' + String.fromCharCode(65 + tracked.flag) : ''].filter(Boolean).join(' · ') :
         bots.length + ' bots · ' + snapshot.vehicles.length + ' vehicles';
     const marker = (p, color, radius, height, opacity = 1, tracked = false) => {
         const dot = new THREE.Mesh(new THREE.SphereGeometry(radius, 8, 5),

@@ -77,7 +77,7 @@ static int squad_bound(int i,Bot *b,Fight *f,void *soldier,int team,ULONGLONG t)
         return 0;
     }
     if (t>=f->flankUntil && t>=f->supportUntil && t>=f->boundAt &&
-        t-f->firstSeenAt>900 && dist2d(p,f->threat)<55) {
+        t-f->firstSeenAt>(ULONGLONG)skills[i].flankDelay && dist2d(p,f->threat)<55) {
         f->boundAt=t+900+(i%6)*90;
         int leader=squad_leader(i);
         if (leader>=0) for (int j=0;j<H->botCount;j++) {

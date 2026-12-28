@@ -22,6 +22,8 @@ Copy-Item "$root\out\xinput9_1_0.dll", "$root\out\ThugbotCore.dll" "$dst\out"
 [Thugbot]
 ; Bot gunfight level: easy, normal, hard, veteran, elite
 Difficulty=hard
+; Set to 0 for uniform skill and tactics at this difficulty
+BotPersonalities=1
 ; 0 = cautious: takes cover early when hurt or outnumbered, falls back when there is no cover
 ; 1 = normal: fights back, covers when badly hurt, pops up from cover to shoot
 ; 2 = aggressive: covers only when nearly dead, pushes in close and knifes

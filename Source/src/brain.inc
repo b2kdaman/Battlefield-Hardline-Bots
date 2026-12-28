@@ -1760,6 +1760,7 @@ static void bot_think(int i)
     Bot *b = &g_bot[i];
     void *player = H->bots[i];
     b->onFootRoute=0;
+    skill_update(i,player?(char*)player+OFF_PLAYER_NAME:NULL,g_set.difficulty,variedBots);
     if (b->player != player) { botOutcome[i]=NULL;botOutcomeAt[i]=0;memset(b, 0, sizeof *b); b->player = player; b->targetFlag = -1; b->lroute = -1; b->stuckSpot = -1; b->seed = (unsigned)(uintptr_t)player >> 4; }
     {   // in a vehicle: drive.inc
         int seat = -1;
