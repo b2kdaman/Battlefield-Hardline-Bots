@@ -73,6 +73,12 @@ static void live_snapshot(void)
             live_string(f,(char*)pl+OFF_PLAYER_NAME);fputc(']',f);
         }
     }
+    fputs("],\"strategy\":[",f);
+    for (int team=1;team<=2;team++) {
+        const TeamPlan *p=plans+team;
+        fprintf(f,"%s{\"team\":%d,\"attack\":%d,\"defend\":%d,\"guards\":%d,\"pressure\":%d}",
+            team==1?"":",",team,p->attack-1,p->defend-1,p->guards,p->pressure!=0);
+    }
     fputs("],\"flags\":[", f);
     int count = 0;
     for (int k = 0; k < g_cpCount; k++) {

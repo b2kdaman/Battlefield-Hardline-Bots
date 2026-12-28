@@ -311,8 +311,10 @@ static int radio_line(Bot *b,const char *message)
     teamRadio[team].at=now;
     return 1;
 }
+static void team_reset(void);
 static void brain_level_reset(void)
 {
+    team_reset();
     memset(radioSpeakerAfter,0,sizeof radioSpeakerAfter);memset(radioTacticalAfter,0,sizeof radioTacticalAfter);
     memset((void *)botOutcome,0,sizeof botOutcome);memset(botOutcomeAt,0,sizeof botOutcomeAt);
     service_reset();roundStarted=now_ms();memset(teamRadio,0,sizeof teamRadio);

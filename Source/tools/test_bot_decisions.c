@@ -18,7 +18,7 @@ typedef struct {
     ULONGLONG attackChooseAt, avoidUntil, spawnAt;
 } Bot;
 typedef struct {
-    int ok, owner, attackers[3], enemies[3];
+    int ok, owner, attackers[3], enemies[3], friends[3];
     float pos[3];
 } FlagInfo;
 static Bot g_bot[32];
@@ -31,7 +31,42 @@ static int in_area(const float *p, const FlagInfo *f, float scale)
 {
     return dist2d(p,f->pos) < 12*scale && fabsf(p[1]-f->pos[1]) < 8;
 }
+#include "team_plan.inc"
 #include "squad_attack.inc"
+
+static void strategy(void)
+{
+    FlagInfo flags[4]={0};
+    for (int j=0;j<4;j++) { flags[j].ok=1; flags[j].owner=j<2?1:2; }
+    flags[2].enemies[1]=5;
+    team_plan(1,31,.3f,flags,4,1000);
+    TeamPlan *p=plans+1;
+    assert(p->attack==4 && p->guards==9);
+    assert(team_focus(1,3,0,8,0)>0 && team_focus(1,3,8,8,0)==0);
+    flags[1].enemies[1]=5;
+    team_plan(1,31,.3f,flags,4,3000);
+    assert(!p->pressure && p->guards==9);
+    team_plan(1,31,.3f,flags,4,5000);
+    assert(p->pressure==2 && p->guards>9 && p->defend==2);
+    assert(team_focus(1,1,0,0,1)>48 && !team_focus(1,1,p->demand,0,1));
+    flags[1].friends[1]=12;
+    team_plan(1,31,.3f,flags,4,7000); assert(p->pressure);
+    team_plan(1,31,.3f,flags,4,9000); assert(!p->pressure && p->guards==9);
+    flags[1].owner=2;
+    team_plan(1,31,.3f,flags,4,9010); assert(p->guards<9 && p->attack!=1);
+    team_plan(2,32,0,flags,4,9010); assert(!plans[2].guards && plans[2].attack==1);
+    flags[0].owner=2;
+    team_plan(1,31,.3f,flags,4,9050); assert(!p->guards);
+    team_plan(2,32,.3f,flags,4,9050); assert(plans[2].guards==32 && !plans[2].attack);
+    flags[0].owner=1;
+    for (int n=1;n<=63;n++) {
+        team_plan(1,n,.8f,flags,4,10000+3000*n);
+        int count=0;
+        for (int i=0;i<n;i++) count+=team_guard(i,n,p->guards);
+        assert(count==p->guards && count<n);
+    }
+    memset(plans,0,sizeof plans);
+}
 
 static void reset_flags(void)
 {
@@ -188,7 +223,7 @@ static void test_cover(void)
 
 int main(void)
 {
-    test_squads();
+    strategy(); test_squads();
     test_reaction();
     test_cover();
     puts("420 squad scenarios, flag transitions, damage, threat and cover checks passed");

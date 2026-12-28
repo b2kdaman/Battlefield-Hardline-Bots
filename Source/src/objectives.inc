@@ -1,7 +1,7 @@
 // Thugbot objectives (included by brain.inc after combat.inc): where each bot goes when it is not fighting.
 //
 //   Flags (Conquest, Turf War - any mode with takeable ServerCapturePointEntity flags):
-//     defenders (DefendShare of each team, a fixed set of bots) hold the owned flag under the most threat (enemies
+//     defenders (DefendShare adjusted for pressure) hold the owned flag under the most threat (enemies
 //     within 45 m), patrolling inside it; with nothing owned they attack like everyone else.
 //     attackers go for flags their team doesn't own: nearest first, spread over the flags (a flag that already has its
 //     share of the team's attackers costs more), neutral flags preferred, lightly guarded ones preferred. They stay in
@@ -9,7 +9,7 @@
 //     so they don't dither between two.
 //     team owns every flag: patrol a random one (changes every 30 s per bot).
 //   No flags (Team Deathmatch, or modes whose objectives aren't mapped yet - Heist, Blood Money, Hotwire, Crosshair,
-//   Rescue): hunt - the nearest live enemy (humans too), spread by a per-bot jitter; with none alive, the learned
+//   Rescue): hunt recent friendly sightings, then use learned
 //   death heat (where fights happen).
 // Returns 1 when it set b->target (and b->targetFlag: flag index, or -1).
 
@@ -34,6 +34,16 @@ static int g_flagRaw[MAX_CPS], g_flagStable[MAX_CPS], g_flagStableSet[MAX_CPS];
 static ULONGLONG g_flagRawAt[MAX_CPS];
 static float g_flagGroundY[MAX_CPS];
 
+#include "team_plan.inc"
+static void team_reset(void)
+{
+    memset(plans,0,sizeof plans);
+    memset(g_flagStableSet,0,sizeof g_flagStableSet);
+    memset(g_flagGroundCp,0,sizeof g_flagGroundCp);
+    memset(g_defendChooseAt,0,sizeof g_defendChooseAt);
+    memset(g_defendUntilFlag,0,sizeof g_defendUntilFlag);
+    g_fiFrame=~0u;
+}
 static int g_flagOwnerSeen[MAX_CPS];
 static unsigned g_flagChanges;
 static void objective_flags_dump(void);
@@ -81,31 +91,25 @@ static void flags_survey(void)
             g_flagOwnerSeen[f] = fi->owner;
         }
     }
-    int owned[3] = {0}, total = 0, roster[3] = {0};
-    memset(g_eligibleTeam, 0, sizeof g_eligibleTeam);
-    for (int f = 0; f < g_cpCount; f++) if (g_fi[f].ok) {
-        total++; if (g_fi[f].owner == 1 || g_fi[f].owner == 2) owned[g_fi[f].owner]++;
-    }
-    for (int i=0; i<H->botCount; i++) if (H->bots[i]) {
-        int team = FIELD(H->bots[i], OFF_PLAYER_TEAM, int);
-        if (team == 1 || team == 2) g_eligibleTeam[team]++;
-    }
+    int roster[3]={0}, teams[MAX_BOTS]={0};
+    memset(g_eligibleTeam,0,sizeof g_eligibleTeam);
     for (int i = 0; i < H->botCount; i++) {
         g_flagRole[i] = 0; g_flagVoted[i] = -1;
         if (!H->bots[i]) continue;
         int team = FIELD(H->bots[i], OFF_PLAYER_TEAM, int);
         if (team != 1 && team != 2) continue;
-        int rank = roster[team]++, count = g_eligibleTeam[team];
-        int hostile = total-owned[team];
-        float share = g_set.defendShare;
-        if (share > 0 && owned[team] && hostile > 0 && count >= 12)
-            share = fmaxf(share, fminf(0.55f, 1.0f - (10.0f * hostile)/count));
-        int guards = (int)(count*share + 0.5f);
-        g_flagRole[i] = ((rank+1)*guards + count/2)/count > (rank*guards + count/2)/count;
+        teams[i]=team; g_eligibleTeam[team]++;
         int f = g_bot[i].targetFlag;
         if (f >= 0 && f < g_cpCount && bot_soldier(H->bots[i]) && !g_bot[i].inVehicle) {
             g_fi[f].attackers[team]++; g_flagVoted[i] = f;
         }
+    }
+    ULONGLONG now=now_ms();
+    for (int team=1;team<=2;team++)
+        team_plan(team,g_eligibleTeam[team],g_set.defendShare,g_fi,g_cpCount,now);
+    for (int i=0;i<H->botCount;i++) if (teams[i]) {
+        int team=teams[i];
+        g_flagRole[i]=team_guard(roster[team]++,g_eligibleTeam[team],plans[team].guards);
     }
 }
 
@@ -333,6 +337,7 @@ static int objective_flags(int i, Bot *b, int team, const float *pos)
             int assigned = g_fi[f].attackers[team] - (g_flagVoted[i] == f);
             float threat = fminf(4.0f, (float)g_fi[f].enemies[team]);
             float score = fminf(350,dist2d(pos,g_fi[f].pos))*0.13f + assigned*34.0f - threat*16.0f;
+            score-=team_focus(team,f,assigned,0,1);
             if (assigned == 0) score -= 48;
             if (g_defendUntilFlag[i] == (unsigned)(f+1) && t < g_defendChooseAt[i]) score -= 48;
             if (score < bestScore) { bestScore = score; best = f; }

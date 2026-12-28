@@ -28,7 +28,7 @@ static int choose_attack_flag(int i, Bot *b, int team, const float *pos,
                     + others * 11.f + (others >= share ? 60.f * (others - share + 1) : 0)
                     - (others == 0 ? 70.f : 0)
                     + (fi->owner == 0 ? -25.f : 0)
-                    + fi->enemies[team] * 6.f;
+                    + fi->enemies[team] * 6.f - team_focus(team,f,others,share,0);
         // Score the leader's destination before commitment. A late override
         // could undo the watchdog and flip the vote on every subsequent tick.
         if (f == preferred && !dead && others < share) score -= 110.f;

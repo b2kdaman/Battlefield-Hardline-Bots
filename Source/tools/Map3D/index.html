@@ -47,6 +47,7 @@ a{color:var(--acc)}
   <div class="row"><button id="listClips">Match replay</button><select id="clip" aria-label="Recorded minute" hidden></select></div>
   <div class="row" id="replayTools" hidden><button id="playClip">Play</button><input id="frame" type="range" min="0" value="0" aria-label="Replay time"><button id="checkHeight">Check route heights</button></div>
   <output id="clipStatus"></output>
+  <div id="teamStatus" hidden></div>
   <div id="roadStatus" hidden></div>
   <div class="row"><span id="liveStatus" role="status"></span><select id="liveBot" aria-label="Follow a bot" hidden><option value="">Follow a bot</option></select></div>
   <div class="row"><label title="Where vehicles stand when a round starts (the bots save them while a map runs)"><input type="checkbox" id="sVehs" checked><span class="sw" style="background:#ffd43b"></span>Vehicles <span id="vehCount"></span></label><label title="The model name above each vehicle"><input type="checkbox" id="sVehNames">Names</label></div>
@@ -878,6 +879,15 @@ function renderLive(snapshot) {
     clearLive();
     const driving = available && snapshot.driving;
     $('roadStatus').hidden = !driving;
+    const teams = available && snapshot.flags?.length && snapshot.strategy;
+    $('teamStatus').hidden = !teams;
+    if (teams) {
+        const letter = id => id >= 0 ? String.fromCharCode(65 + id) : '–';
+        $('teamStatus').textContent = teams.map(p =>
+            'Team ' + p.team + ' · attack ' + letter(p.attack) + ' · ' +
+            (p.pressure ? 'reinforce ' : 'defend ') + letter(p.defend) +
+            ' · ' + p.guards + ' guards').join('  /  ');
+    }
     if (!available) {
         lastFollowPoint = null;
         $('liveStatus').textContent = snapshot ? 'Running map · ' + snapshot.map : 'Waiting for the Hardline server…';
@@ -958,6 +968,7 @@ $('liveOn').onchange = () => {
     if ($('liveOn').checked) { pauseClip();clipRequest++;recording=[];$('replayTools').hidden=true;$('clipStatus').textContent='';pollLive(liveGeneration); }
     else {
         $('liveBot').hidden = $('liveMap').hidden = $('liveServer').hidden = true;
+        $('teamStatus').hidden = true;
         $('roadStatus').hidden = true;
         $('liveStatus').textContent = '';
     }
