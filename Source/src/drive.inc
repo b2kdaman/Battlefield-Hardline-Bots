@@ -48,7 +48,9 @@ static int solid_wall(const float *c0, float dx, float dz, float from, float to,
 }
 #include "drive_control.inc"
 
+#include "car_orders.inc"
 typedef struct Drive {
+    CarOrders orders;
     DriveBlock blocks[NAV_VEHICLE_AVOIDS];
     ULONGLONG steerAt, previewAt;
     float reverseStart[3], rearSteer, previewFrom[3], previewTo[3];
@@ -485,6 +487,7 @@ static void road_reset(void)
     memset(&roads,0,sizeof roads);
     memset(roadWait,-1,sizeof roadWait);
     memset(g_track,0,sizeof g_track);
+    memset(g_drv,0,sizeof g_drv);
     nav_set_road_risk(NULL,NULL,NULL);
     free(roadCosts); roadCosts=NULL; roadRefresh=0;
 }
@@ -1273,6 +1276,7 @@ static int preview_clear(Drive *d, const float *vp, const float *next, DriveShap
 }
 
 #include "drive_speed.inc"
+#include "car_tactics.inc"
 static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
 {
     ULONGLONG t = now_ms();
@@ -1282,7 +1286,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         roadWait[i]=-1;
         if (b->crewVeh == v) { static unsigned rl; if (rl++ < 80) H->log("drive: %s reboard done - back in the %s seat %d", (char *)b->player + OFF_PLAYER_NAME, vehicle_name(v), seat); }
         b->crewVeh = NULL; b->npts = 0; b->wp = 0; b->planAt = 0; b->takingAt = 0;   // (its walking route is no use in a car)
-        if (!name_is_air(vehicle_name(v))) veh_hp_note(v, 1, 1);
+        if (!seat && !name_is_air(vehicle_name(v))) veh_hp_note(v, 1, 1);
         memset(d, 0, sizeof *d); d->veh = v; d->progressAt = t; d->startAt = t; if (seat == 0) { g_drives++; squad_board_call(i, v, t); }
         void *rs = FIELD(b->player, 0x1648, void *);   // the soldier stays where it got in: the car is there
         const float *sp = rs && !IsBadReadPtr(rs, 0x400) ? soldier_pos(rs) : NULL;
@@ -1330,6 +1334,10 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         memcpy(b->jobDest,dock,12);
         b->npts=b->wp=0;b->planAt=0;d->roadGoal[0]=0;
         H->log("drive: %s assigned vault from %.0f m",(char*)b->player+OFF_PLAYER_NAME,dist2d(vp,dock));
+    }
+    if (d->orders.changed) {
+        if (dist2d(b->target,d->orders.goal)<.1f) memcpy(b->target,d->orders.original,12);
+        d->orders.changed=0;
     }
     int cruising=jobs_mode()==MJ_HOT && strstr(vehicle_name(v),"_HW")!=NULL;
     if(cruising){
@@ -1387,6 +1395,8 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
             }
         }
     }
+    if (!seat && !d->exitFrom)
+        car_tactics(i,b,d,v,vp,team,t,pickup || cruising || b->jobCar==v);
     float toTarget = dist2d(vp, b->target);
     if(!seat && b->jobCar==v && !pickup && (toTarget<40 ||
        (d->onNet && b->npts && b->wp>=b->npts && dist2d(vp,b->path+3*(b->npts-1))<10))){
@@ -1422,15 +1432,26 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         return 1;
     }
     if (d->exitFrom) { vehicle_exit(b, t, d, "leaving"); return 1; }
-    if (!cruising && !pickup && (toTarget < VEH_ARRIVE_M || (!d->finalRun && toTarget >= 150 && (b->wp >= b->npts) && d->roadGoal[0] != 0 && dist2d(vp, d->roadGoal) < 8))) { g_driveArrivals++; const char *why0 = toTarget < VEH_ARRIVE_M ? "near the flag" : "end of the road";
+    CarOrders *orders=&d->orders;
+    if ((orders->order==CAR_DROP || orders->order==CAR_WITHDRAW) && toTarget<7 && fabsf(vp[1]-b->target[1])<3) {
+        if (d->speed>2.5f) { b->fwd=-1; b->why="braking for dismount"; return 1; }
+        if (orders->order==CAR_WITHDRAW) {
+            g_crewCall[i].v=v; g_crewCall[i].at=t; g_crewCall[i].flag=-1;
+            b->noVeh=v; b->noVehUntil=t+45000;
+            vehicle_exit(b,t,d,"withdrawal complete"); return 1;
+        }
+    }
+    if (!cruising && !pickup && (orders->order==CAR_ROUTE || (orders->order==CAR_DROP && fabsf(vp[1]-b->target[1])<3)) &&
+        (toTarget < (orders->order==CAR_DROP?7:VEH_ARRIVE_M) || (!d->finalRun && toTarget >= 150 && (b->wp >= b->npts) && d->roadGoal[0] != 0 && dist2d(vp, d->roadGoal) < 8))) { g_driveArrivals++; const char *why0 = toTarget < VEH_ARRIVE_M ? "near the flag" : "end of the road";
         if (b->targetFlag >= 0) { g_crewCall[i].v = v; g_crewCall[i].at = t; g_crewCall[i].flag = b->targetFlag; crew_dismount(b, t, d, v, vp, b->targetFlag, toTarget, why0); } else vehicle_exit(b, t, d, why0);
         return 1; }
     // Riders on their way (at the start of a drive): wait for them, up to 10 s
-    if (t - d->startAt < 10000) {
+    if (t - d->startAt < 10000 && t>=orders->evadeUntil && orders->hp>.35f) {
         int coming = 0;
         for (int o = 0; o < H->botCount; o++) if (o != i && !g_bot[o].inVehicle && g_bot[o].boardHeli == v && t - g_bot[o].boardHeliAt < 2000) coming++;
         if (coming) { d->progressAt = t; memcpy(d->progressPos, vp, 12); return 1; }
-        if (t - d->startAt < 8000 && squad_coming(i, v, vp, t)) { b->why = "waiting for its squad"; d->progressAt = t; memcpy(d->progressPos, vp, 12); return 1; }   // (squad_board_call: up to 8 s)
+        if (car_wait(squad_coming(i,v,vp,t),veh_seat_guess(vehicle_name(v))-veh_occupants(v),
+                    orders->hp,t<orders->evadeUntil,t-d->startAt)) { b->why = "waiting for its squad"; d->progressAt = t; memcpy(d->progressPos, vp, 12); return 1; }   // (squad_board_call: up to 8 s)
     }
     DriveShape car = drive_shape(vehicle_name(v));
     // Back out before waiting for a replacement route. The path may already be empty.
@@ -1438,7 +1459,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
     if (!pickup && drive_journey(i, b, d, v, vp, t)) return 1;
     if (pickup) d->journey.count = 0;
     if (drive_leave_slot(b, d, v, vp, t)) return 1;
-    if (!pickup && !d->finalRun && b->targetFlag >= 0 && toTarget < 150 && (b->wp >= b->npts) && d->roadGoal[0] != 0 && dist2d(vp, d->roadGoal) < 8) { d->finalRun = 1; d->finalAt = t; d->finalChkAt = 0; }
+    if (!orders->order && !pickup && !d->finalRun && b->targetFlag >= 0 && toTarget < 150 && (b->wp >= b->npts) && d->roadGoal[0] != 0 && dist2d(vp, d->roadGoal) < 8) { d->finalRun = 1; d->finalAt = t; d->finalChkAt = 0; }
     // The last stretch: the road or route gets no closer, the flag is under 150 m. Straight at it over open ground, not fast, until a wall, a drop or no headway
     // (then this is as close as it goes: everyone out), or 25 s
     if (d->finalRun) {
@@ -1502,7 +1523,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
             vn = vnet_path(vp, b->target, tryPath, BRAIN_PATH_MAX);
             if (vn && dist2d(vp, tryPath) > 25) vn = 0;
             if (vn) memcpy(b->path, tryPath, (size_t)vn * 12);
-        } else if(d->approachRetries || t<d->alternateRoadUntil)vn=0;
+        } else if(orders->order || d->approachRetries || t<d->alternateRoadUntil)vn=0;
         else {
             vn=b->jobCar==v && !pickup?riptide_depart(vp,b->target,b->path,BRAIN_PATH_MAX):0;
             if(!vn)vn=vnet_path(vp,b->target,b->path,BRAIN_PATH_MAX);
@@ -1560,6 +1581,11 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         if (drive_leave_slot(b, d, v, vp, t)) return 1;
     }
     if (!b->npts && d->noRouteSince && t - d->noRouteSince > 3000) {
+        if (orders->order) {
+            if (orders->order==CAR_INTERCEPT) orders->chaseAfter=t+12000;
+            car_change(i,b,d,CAR_ROUTE,0); orders->scanAt=t+8000;
+            return 1;
+        }
         if (b->targetFlag >= 0 && toTarget < 150) { d->finalRun = 1; d->finalAt = t; d->finalChkAt = 0; return 1; }
         g_driveGiveUps++; vehicle_exit(b, t, d, "no road to the flag"); return 1;
     }
@@ -1799,6 +1825,10 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         int following = d->queueGap <= DRIVE_QUEUE_REACH;
         float followLimit = following ? drive_follow_limit(d->queueGap, d->speed, d->queueLead) : vmax;
         vwant = fminf(vwant, followLimit);
+        if (orders->order==CAR_DROP || orders->order==CAR_WITHDRAW)
+            vwant=fminf(vwant,2.5f+.42f*fmaxf(0,toTarget-6));
+        if (orders->order==CAR_INTERCEPT && orders->hasCrew && t<orders->visibleUntil &&
+            dist2d(vp,orders->hostile)<40) vwant=fminf(vwant,8);
         if (strictNet && d->cross > 3) vwant = fminf(vwant, d->cross > 8 ? 7.0f : 11.0f);
         if (d->footAhead > 0 && d->footAhead < 10) vwant = fminf(vwant, 5.0f);
         if (d->freeC < 13.5f) vwant = fminf(vwant, d->freeC < 6 ? fmaxf(3.0f, d->freeC * 0.8f) : 8.0f);
@@ -1892,6 +1922,19 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         if (d->freeC < 5 && (t / 250) % 2) b->fwd = -0.5f;   // (brake taps close to something; partial throttle does nothing)
     }
 
+    // Evasion is subordinate to the route, wheel clearance and collision brakes.
+    if (t<orders->evadeUntil && !d->edgeSlow && !d->yield &&
+        !d->queueing && !d->laneBlocked && !d->avoidTurn && d->freeC>=12 &&
+        d->footAhead>10 && b->fwd>0 && fabsf(b->turn)<.35f) {
+        float kick=dodge_input(d->freeL,d->freeR,err,d->speed,((i+t/900)%2)?1:-1);
+        if (kick) {
+            float yaw=drive_yaw(d,v,t)-kick;
+            float q[]={vp[0]+9*sinf(yaw),vp[1],vp[2]+9*cosf(yaw)};
+            if (preview_clear(d,vp,q,car,mask,0,t)) {
+                b->turn+=kick; b->why="evading fire";
+            }
+        }
+    }
     // Parked nose-in against something (a wall, a fence) with the way out behind: back out first.
     if (!d->checkedFront) {
         d->checkedFront = 1;
@@ -2575,7 +2618,9 @@ static void squad_board_call(int i, void *v, ULONGLONG t)
 static int squad_coming(int i, void *v, const float *vp, ULONGLONG t)
 {
     int n = 0;
-    for (int o = 0; o < H->botCount; o++) if (o != i && g_getIn[o].v == v && t < g_getIn[o].until && dist2d(g_bot[o].lastPos, vp) < 45) n++;
+    for (int o = 0; o < H->botCount; o++) if (o != i && g_getIn[o].v == v && t < g_getIn[o].until &&
+        g_bot[o].alive && !g_bot[o].inVehicle && !g_bot[o].enemy &&
+        fabsf(g_bot[o].lastPos[1]-vp[1])<6 && dist2d(g_bot[o].lastPos, vp) < 45) n++;
     return n;
 }
 
