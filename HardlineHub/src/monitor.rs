@@ -128,12 +128,24 @@ impl Monitor {
             .as_ref()
             .filter(|(_, _, at)| at.elapsed().unwrap_or_default().as_secs() < 90)
             .map(|(_, v, _)| v);
-        json!({"online":p.online,"client":p.client,"live":data,"perf":perf,"matching":pid.is_some() && self.build})
+        json!({"online":p.online,"client":p.client,"launcher":p.launcher,"gameWindow":p.game_window,"live":data,"perf":perf,"matching":pid.is_some() && self.build})
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launcher_is_not_the_game() {
+        let mut monitor = Monitor::default();
+        let mut p = Processes::default();
+        p.launcher = true;
+        let root = Path::new("absent-test-root");
+        let state = monitor.sample(root, &p);
+        assert_eq!(state["launcher"], true);
+        assert_eq!(state["client"], false);
+        p.client = true;
+        assert_eq!(monitor.sample(root, &p)["client"], true);
+    }
     #[test]
     fn match_process() {
         let snap = json!({"session":"25200-42-12","bots":[{"style":"Mobile","vehicle":"SUV"},{"style":"Support","vehicle":""}]});

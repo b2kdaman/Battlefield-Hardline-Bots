@@ -7,6 +7,7 @@ Import-Module -Name "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.Pow
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing
 $hubDir = $PSScriptRoot
 . "$hubDir\Rotation.ps1"
+. "$hubDir\Shutdown.ps1"
 . "$hubDir\Tools.ps1"
 . "$hubDir\Icons.ps1"
 $hubLauncher = Join-Path (Split-Path $hubDir) 'ThugbotHardline-V0.5\Thugbot-Launcher.ps1'
@@ -47,8 +48,40 @@ function Set-HubPage([string]$page) {
 function Confirm-HubAction($text) {
     [Windows.MessageBox]::Show($win,$text,'Hardline Hub','YesNo','Question','No') -eq 'Yes'
 }
+# The WPF process owns the foreground when Play is pressed. Rust identifies
+# the local game window. Recheck ownership here before requesting activation.
+Add-Type -Name GameWindow -Namespace HardlineHub -MemberDefinition '
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int show);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+'
+function Request-HubGameFocus {
+    if ($TestHub) {return}
+    $hubState.focusUntil=[DateTime]::UtcNow.AddSeconds(90)
+    $hubState.focusAttempts=0
+}
+function Update-HubGameFocus($packet) {
+    if (!$hubState.focusUntil -or [DateTime]::UtcNow -ge $hubState.focusUntil -or !$packet.gameWindow) {return}
+    $handle=[IntPtr]([long]$packet.gameWindow[0])
+    [uint32]$owner=0
+    [void][HardlineHub.GameWindow]::GetWindowThreadProcessId($handle,[ref]$owner)
+    if (!$owner -or $owner -ne $packet.gameWindow[1]) {return}
+    $hubState.focusAttempts++
+    if ([HardlineHub.GameWindow]::IsIconic($handle)) {
+        [void][HardlineHub.GameWindow]::ShowWindowAsync($handle,9)
+    }
+    if ([HardlineHub.GameWindow]::GetForegroundWindow() -eq $handle -or
+        [HardlineHub.GameWindow]::SetForegroundWindow($handle) -or $hubState.focusAttempts -ge 3) {
+        $hubState.focusUntil=$null
+    }
+}
 function Test-HubClient {
-    return [bool](Get-Process -Name bfh,bfhcte,lanbfh,BFUlauncher -ErrorAction SilentlyContinue)
+    if (Get-Process -Name bfh,bfhcte,lanbfh -ErrorAction SilentlyContinue) { return $true }
+    if (!$clientDir) { return $false }
+    $helper = Join-Path $clientDir 'BFUlauncher.exe'
+    return [bool](Get-Process -Name BFUlauncher -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $helper })
 }
 function Start-HubServer {
     if ($script:sel -ne 1) { Select-Server 1 } else { Refresh-Servers }
@@ -117,8 +150,9 @@ function Set-HubStatus($packet) {
         $hub["State$i"].Text=if ($ok) { @('Running','Running','Running','Running','Online','Listed')[$i] } elseif ($off -and $i -ge 4) { 'Offline' } elseif ($i -ge 4) { 'Waiting' } else { 'Stopped' }
     }
     $hub.SvcCount.Text="$total of 6 ready"
-    $hub.Health.Text=if ($packet.client) {'GAME OPEN'} elseif ($off) {'OFFLINE'} elseif (!$up) {'STARTING'} elseif ($total -lt 6) {'CHECK SERVICES'} elseif (!$live) {'SERVER ONLINE'} else {'LIVE'}
-    $hub.Led.Fill=if($total -eq 6){$hubGreen}elseif($off){$hubDim}else{$hubOrange}
+    $launching=$packet.launcher -and !$packet.client
+    $hub.Health.Text=if ($packet.client) {'GAME OPEN'} elseif ($launching) {'LAUNCHING'} elseif ($off) {'OFFLINE'} elseif (!$up) {'STARTING'} elseif ($total -lt 6) {'CHECK SERVICES'} elseif (!$live) {'SERVER ONLINE'} else {'LIVE'}
+    $hub.Led.Fill=if($launching){$hubOrange}elseif($total -eq 6){$hubGreen}elseif($off){$hubDim}else{$hubOrange}
     $hub.Health.Foreground=$hub.Led.Fill
     $hub.ServerTag.Text=if($up){
         $round=[int]$s1.Info[6]+1
@@ -139,7 +173,7 @@ function Set-HubStatus($packet) {
     $hub.Backend.Content=if ($running -lt 4){'Start services'}elseif($off){'Stop services'}else{'Stop all'}
     $enabled=!$script:busy -and !$hubState.busy
     $hub.Restart.IsEnabled=$enabled -and !$off
-    $hub.Play.IsEnabled=$enabled -and !$packet.client -and [DateTime]::UtcNow -ge $hubState.playAfter
+    $hub.Play.IsEnabled=$enabled -and !$packet.client -and !$launching -and [DateTime]::UtcNow -ge $hubState.playAfter
     $hub.StartStop.IsEnabled=$enabled
     $hub.Backend.IsEnabled=$enabled
     $hub.Consoles.Content=if ($packet.show) {'Hide windows'}else{"Show windows ($($packet.hidden))"}
@@ -171,7 +205,7 @@ function Set-HubStatus($packet) {
     $hub.Core.Text=if (!$live){'Waiting for bot telemetry'}elseif ($packet.matching){'Loaded build matches launcher'}else{'Loaded build differs from launcher'}
     $hub.Core.Foreground=if (!$live){$hubDim}elseif($packet.matching){$hubGreen}else{$hubOrange}
     $hub.Load.Text=if ($live.pressure){'Reducing AI work'}elseif($perf){'Peak {0:0.#} ms    /    Load shedding {1:0.#}%' -f $perf.worst,$perf.shed}else{''}
-    $issue=if ($off){'Press Play to start the services, launch Server 1 and join.'}elseif(!$up){'Waiting for Server 1 to respond to RCON.'}elseif($total -lt 6){'Waiting for local services and game registration.'}elseif(!$live){'Server 1 is online. Waiting for a fresh bot snapshot.'}elseif(!$packet.matching){'Restart Server 1 to load the launcher build.'}elseif($packet.client){'Hardline is open. You can minimize this window.'}else{'Server 1 is ready. Press Play to join with your saved profile.'}
+    $issue=if ($launching){'BFUlauncher is starting Hardline. Waiting for the game process.'}elseif ($off){'Press Play to start the services, launch Server 1 and join.'}elseif(!$up){'Waiting for Server 1 to respond to RCON.'}elseif($total -lt 6){'Waiting for local services and game registration.'}elseif(!$live){'Server 1 is online. Waiting for a fresh bot snapshot.'}elseif(!$packet.matching){'Restart Server 1 to load the launcher build.'}elseif($packet.client){'Hardline is open. You can minimize this window.'}else{'Server 1 is ready. Press Play to join with your saved profile.'}
     if (!$hubState.info -or $hubState.prior -ne $issue) {
         $hubState.prior=$issue
         $hubState.info=$issue
@@ -231,7 +265,11 @@ function Initialize-HubView {
         $evt=[Threading.EventWaitHandle]::OpenExisting('Local\HardlineHub.BFH.Toggle')
         try { [void]$evt.Set() } finally { $evt.Dispose() }
     })
-    $win.Add_Closed({ $hubTimer.Stop(); $hubPipe.Dispose() })
+    $win.Add_Closed({
+        $hubState.closed=$true
+        $hubTimer.Stop()
+        $hubPipe.Dispose()
+    })
     $hubState.ready=$true
 }
 function Save-HubPreview([string]$name='preview') {
@@ -250,15 +288,17 @@ function Receive-Hub {
     try {
         if ($script:hubRead.IsCompleted) {
             $line=$script:hubRead.GetAwaiter().GetResult()
-            if (!$line) { $hubTimer.Stop(); $win.Close(); return }
+            if (!$line) { $hubState.disconnected=$true; $hubTimer.Stop(); $win.Close(); return }
             $script:hubRead=$hubPipe.ReadLineAsync()
             $hubState.packet=$line | ConvertFrom-Json
             if ($hubState.packet.activate) {
+                $hubState.focusUntil=$null
                 if ($win.WindowState -eq 'Minimized') { $win.WindowState='Normal' }
                 [void]$win.Activate()
             }
             $glTimer.Stop(); $polTimer.Stop()
             if (!$hubState.packet.online[1]) { $hubState.auth='' }
+            Update-HubGameFocus $hubState.packet
             Set-HubStatus $hubState.packet
             if ($hubState.page -eq 'Home') { Update-HubRotation }
         }
@@ -366,4 +406,9 @@ $hubOnLoad=[Windows.RoutedEventHandler]{
 }
 [Windows.EventManager]::RegisterClassHandler([Windows.Window],[Windows.FrameworkElement]::LoadedEvent,$hubOnLoad)
 . $hubLauncher
+# Run after ShowDialog unwinds so a pending Play or Restart cannot race cleanup.
+if ($hubState.disconnected) { exit 1 }
+if (!$TestHub -and $hubState.ready -and $hubState.closed) {
+    Stop-HubSession
+}
 if (!$hubState.ready -or ($TestHub -and $hubState.testPhase -ne 3)) {exit 1}

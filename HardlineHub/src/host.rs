@@ -60,6 +60,10 @@ const EXES: [&str; 5] = [
 pub struct Processes {
     pub online: [bool; 5],
     pub client: bool,
+    pub launcher: bool,
+    game_pids: Vec<u32>,
+    pub game_window: Option<(usize, u32)>,
+    game_area: i64,
     pub servers: Vec<u32>,
     pub windows: HashMap<usize, u32>,
     pub consoles: Vec<(usize, String, bool)>,
@@ -85,20 +89,43 @@ unsafe extern "system" fn collect(hwnd: HWND, arg: LPARAM) -> i32 {
         let p = &mut *(arg as *mut Processes);
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if p.targets.contains_key(&pid)
+        let game = p.game_pids.contains(&pid);
+        if (game || p.targets.contains_key(&pid))
             && GetWindow(hwnd, GW_OWNER).is_null()
             && GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW as i32 == 0
-            && GetWindowTextLengthW(hwnd) > 0
+            && (game || GetWindowTextLengthW(hwnd) > 0)
         {
             let mut class = [0u16; 64];
             let len = GetClassNameW(hwnd, class.as_mut_ptr(), 64);
             // Leave crash prompts and modal dialogs visible.
-            if String::from_utf16_lossy(&class[..len as usize]) != "#32770" {
+            let class = String::from_utf16_lossy(&class[..len as usize]);
+            if game {
+                let mut r = RECT::default();
+                if IsWindowVisible(hwnd) != 0
+                    && GetWindowLongW(hwnd, GWL_STYLE) & WS_DISABLED as i32 == 0
+                    && GetClientRect(hwnd, &mut r) != 0
+                    && game_surface(&class, r.right, r.bottom)
+                {
+                    let area = i64::from(r.right) * i64::from(r.bottom);
+                    if area > p.game_area {
+                        p.game_area = area;
+                        p.game_window = Some((hwnd as usize, pid));
+                    }
+                }
+            } else if class != "#32770" {
                 p.windows.insert(hwnd as usize, pid);
             }
         }
     }
     1
+}
+
+fn game_surface(class: &str, width: i32, height: i32) -> bool {
+    width >= 480
+        && height >= 270
+        && !class.is_empty()
+        && !matches!(class, "#32770" | "ConsoleWindowClass")
+        && !class.to_ascii_lowercase().contains("splash")
 }
 
 impl Processes {
@@ -121,11 +148,18 @@ impl Processes {
                     item.szExeFile.split(|x| *x == 0).next().unwrap_or_default(),
                 )
                 .to_ascii_lowercase();
-                if matches!(
-                    name.as_str(),
-                    "bfh.exe" | "bfhcte.exe" | "lanbfh.exe" | "bfulauncher.exe"
-                ) {
+                if matches!(name.as_str(), "bfh.exe" | "bfhcte.exe" | "lanbfh.exe") {
                     p.client = true;
+                    if process_path(pid).is_some_and(|path| {
+                        path.eq_ignore_ascii_case(&root.join(&name).to_string_lossy())
+                    }) {
+                        p.game_pids.push(pid);
+                    }
+                } else if name == "bfulauncher.exe"
+                    && let Some(path) = process_path(pid)
+                    && path.eq_ignore_ascii_case(&root.join("BFUlauncher.exe").to_string_lossy())
+                {
+                    p.launcher = true;
                 }
                 if let Some(i) = EXES
                     .iter()
@@ -209,6 +243,11 @@ impl Windows {
     pub fn count(&self) -> usize {
         self.hidden.len()
     }
+    // The view has finished its shutdown sequence. A surviving shared
+    // console must not jump onto the desktop. Keep Drop for view failures.
+    pub fn finish(&mut self) {
+        self.hidden.clear();
+    }
     fn restore(&mut self) {
         for (h, (pid, was)) in self.hidden.drain() {
             unsafe {
@@ -224,5 +263,25 @@ impl Windows {
 impl Drop for Windows {
     fn drop(&mut self) {
         self.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Windows, game_surface};
+    #[test]
+    fn clean_close_forgets_hidden_windows() {
+        let mut windows = Windows::default();
+        windows.hidden.insert(1, (1, 0));
+        windows.finish();
+        assert_eq!(windows.count(), 0);
+    }
+    #[test]
+    fn focus_excludes_prompts_and_splash_screens() {
+        assert!(game_surface("Game", 1280, 720));
+        assert!(!game_surface("Game", 0, 0));
+        assert!(!game_surface("#32770", 1024, 768));
+        assert!(!game_surface("ConsoleWindowClass", 1024, 768));
+        assert!(!game_surface("SplashScreen", 1280, 720));
     }
 }

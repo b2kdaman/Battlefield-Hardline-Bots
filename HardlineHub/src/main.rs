@@ -70,6 +70,7 @@ fn run(dir: &Path, test: bool) -> io::Result<()> {
     loop {
         if let Some(code) = child.try_wait()? {
             return if code.success() {
+                windows.finish();
                 Ok(())
             } else {
                 Err(io::Error::other(format!(
@@ -107,6 +108,7 @@ fn run(dir: &Path, test: bool) -> io::Result<()> {
             if !status.success() {
                 return Err(io::Error::other("The Thugbot window could not open."));
             }
+            windows.finish();
             break;
         }
         for _ in 0..10 {

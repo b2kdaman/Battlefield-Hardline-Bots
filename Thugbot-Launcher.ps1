@@ -1257,11 +1257,24 @@ function Join-Bf4([int]$n) {
     $line = " -blazeIp $blaze -Render.DebugRendererEnable false -Core.IgnoreAlways true -Core.EnableJuice false -DisplayAsserts false -WaterInteract.Enable 0 -super layout.toc -dataPlatform Win32 -webMode MP -Origin_NoAppFocus -AuthCode $($lg[0]) -requestState State_ClaimReservation -requestStateParams `"<data levelmode=\`"mp\`" personaref=\`"$($lg[1])\`" isspectator=\`"false\`" role=\`"soldier\`" gameid=\`"$gid\`" putinsquad=\`"true\`"></data>`"|$blaze|"
     $url = 'bfhlan://' + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($line))
     Say "Joining $($s.Name) (game $gid)..."
-    $handler = Test-Path 'Registry::HKEY_CLASSES_ROOT\bfhlan'
+    # Use the helper from the selected Hardline installation. Only standalone
+    # launchers with no local helper need Windows protocol registration.
+    $hubFocus = Test-Path Function:\Request-HubGameFocus
     $ulaunch = if ($clientDir) { Join-Path $clientDir 'BFUlauncher.exe' } else { '' }
-    if ($handler) { Start-Process $url }
-    elseif ($ulaunch -and (Test-Path $ulaunch)) { Start-Process -FilePath $ulaunch -ArgumentList $url -WorkingDirectory $clientDir }
-    else { Say 'The bfhlan:// link handler is not installed (BF-Portable client setup), and BFUlauncher.exe was not found.' }
+    if ($ulaunch -and (Test-Path -LiteralPath $ulaunch -PathType Leaf)) {
+        try {
+            $helper = Start-Process -FilePath $ulaunch -ArgumentList $url -WorkingDirectory $clientDir -PassThru -ErrorAction Stop
+        } catch {
+            Say 'BFUlauncher could not start. Check the Hardline client folder and try again.'
+            return
+        }
+        Say "Started BFUlauncher.exe (PID $($helper.Id)). Waiting for Hardline."
+        if ($hubFocus) { Request-HubGameFocus }
+    } elseif (!$hubFocus -and (Test-Path 'Registry::HKEY_CLASSES_ROOT\bfhlan')) {
+        Start-Process $url
+    } else {
+        Say 'BFUlauncher.exe is missing. Check the Hardline client folder in Thugbot setup.'
+    }
 }
 
 # ---------------------------------------------------------------- vehicles (Thugbot.ini, shared by all servers)
