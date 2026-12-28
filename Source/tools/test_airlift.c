@@ -23,7 +23,7 @@ static int ray_cast(const float *a,const float *b,float *hit,float *normal)
 }
 static int high_flag(int flag){return 0;}
 static int drop_manifest(void *v,int team,ULONGLONG t,int high,int *seat){*seat=3;return 1;}
-static const char *vehicle_name(void *v){return "transport";}
+static const char *vehicle_name(void *v){return "TRANSPORT_HELI_CR";}
 #include "airlift.inc"
 #include "airlift_approach.inc"
 
@@ -67,14 +67,19 @@ int main(void)
         if (t<2500) assert(!d->releaseAt);
     }
     assert(d->releaseAt && d->issued);
+    // Multiple drops at a low objective must not force an 18-second orbit.
+    transport_approach(0,pos,1,0,pos,0,0,0,5000);
+    assert(d->active && !d->retryAt && !d->releaseAt);
+    transport_approach(0,pos,1,0,pos,0,0,0,5500);
+    assert(d->releaseAt && d->issued);
     terrain=2;
     assert(drop_exit_safe(d,pos));
-    transport_approach(0,pos,1,0,pos,4,0,0,2755);
+    transport_approach(0,pos,1,0,pos,4,0,0,5505);
     assert(d->releaseAt && !drop_exit_safe(d,pos));
     terrain=0;
-    transport_approach(0,pos,1,0,pos,8,0,0,2760);
+    transport_approach(0,pos,1,0,pos,8,0,0,5510);
     assert(!d->releaseAt && !d->stableAt);
-    transport_approach(0,pos,2,0,pos,0,0,0,3000);
+    transport_approach(0,pos,2,0,pos,0,0,0,5750);
     assert(!d->active && !d->releaseAt);
     for(int k=0;k<3;k++) {
         d->active=1;

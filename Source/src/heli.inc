@@ -136,8 +136,11 @@ typedef struct DropRider {
 } DropRider;
 static DropRider g_descent[MAX_BOTS];
 
+static void shuttle_reset(void);
 static void airlift_reset(void)
 {
+    shuttle_reset();
+    memset(g_heli,0,sizeof g_heli);
     memset(g_drop, 0, sizeof g_drop);
     memset(g_descent, 0, sizeof g_descent);
     memset(g_ledgeRider, 0, sizeof g_ledgeRider);
@@ -152,8 +155,11 @@ static int high_flag(int flag)
     return 0;
 }
 
+#include "shuttle.inc"
+
 static int drop_manifest(void *v, int team, ULONGLONG t, int elevated, int *seat)
 {
+    if (troop_transport(vehicle_name(v))) return shuttle_manifest(v,team,t,seat);
     int occupied = 0, highest = -1, ledges = 0;
     for (int j = 0; j < H->botCount; j++) {
         void *pl = H->bots[j]; int s = -1;
@@ -172,6 +178,10 @@ static AirDrop *drop_order(void *v, int team, int seat, ULONGLONG t)
         AirDrop *d = &g_drop[j];
         if (H->bots[j] && d->vehicle == v && d->active && d->team == team && d->releaseAt && t - d->releaseAt < 350 &&
             (seat < 0 || seat == d->seat) && d->flag>=0 && d->flag<g_cpCount && g_fi[d->flag].ok && g_fi[d->flag].owner != team) {
+            if (troop_transport(vehicle_name(v))) {
+                int current;
+                if (!shuttle_manifest(v,team,t,&current) || current!=seat || seat!=d->seat) continue;
+            }
             int pilotSeat = -1;
             const float *p=veh_pos(v);
             if (p && player_vehicle(H->bots[j], &pilotSeat)==v && pilotSeat==0 &&
@@ -258,7 +268,6 @@ static void drop_followup(int i, ULONGLONG t)
     }
 }
 
-static int gun_seat_side(void *v, int prev);   // gunner_heli.inc
 typedef struct HeliCtl { int driftBlocked; void *gunTarget; ULONGLONG gunSince,gunClear; int pivot, detourFlag, detourSide; float detour[3]; ULONGLONG courseAt, detourUntil; int roofOrder; ULONGLONG roofCheckAt; int orbit, orbitSide; ULONGLONG orbitAt; ULONGLONG breakUntil, gndAt, obsAt, scanAt; int gndHit, obsBlocked; float gndY, obsTop; void *tgt; float rateYaw, yawRate; ULONGLONG rateAt; float sign[3], acc[3], prev[3]; ULONGLONG winAt, lastAt; float lastY, vy, lastX, lastZ, vx, vz; int flips[3]; } HeliCtl;
 static HeliCtl g_hctl[MAX_BOTS];
 typedef struct AttackPass {
@@ -356,13 +365,25 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
     float dt = (t - c->lastAt) / 1000.0f;
     if (dt > 0.05f) { c->vy = c->vy * 0.7f + 0.3f * (p[1] - c->lastY) / dt; c->vx = c->vx * 0.7f + 0.3f * (p[0] - c->lastX) / dt; c->vz = c->vz * 0.7f + 0.3f * (p[2] - c->lastZ) / dt; c->lastX = p[0]; c->lastZ = p[2]; c->lastY = p[1]; c->lastAt = t; }
     float yaw = atan2f(m[8], m[10]), pitch = asinf(fmaxf(-1, fminf(1, m[9]))), roll = asinf(fmaxf(-1, fminf(1, m[1])));
-    choose_target(i, b, team, p);
+    int shuttle=troop_transport(vehicle_name(v)) && team>=1 && team<=2;
+    Shuttle *trip=shuttles+i;
+    int pickup=shuttle && (!trip->loaded || trip->flag<0 || trip->flag>=g_cpCount);
+    int covering=shuttle && !pickup && trip->coverUntil;
+    if (shuttle) {
+        b->targetFlag=pickup ? -1 : trip->flag;
+        memcpy(b->target,pickup ? (trip->padKnown ? trip->pad : p) : g_fi[trip->flag].pos,12);
+        b->why=pickup ? "returning for troops" : "delivering troops";
+        if (covering) {
+            memcpy(b->target,trip->cover,12);
+            b->why=trip->contestedAt ? "covering contested flag" : "covering parachutists";
+        }
+    } else choose_target(i, b, team, p);
 
     // an enemy near: attack helicopters go for it
     const char *category = vehicle_name(v);
     int airTarget = 0;
     int attack = strstr(category, "ATTACK") || strstr(category, "attack") || strstr(category, "scout") || strstr(category,"SCOUT"), firing = 0;
-    if (!attack) transport_objective(i, b, c, v, team, p, t);
+    if (!attack && !shuttle) transport_objective(i, b, c, v, team, p, t);
     float aim[3]; memcpy(aim, b->target, sizeof aim);
     float ground = p[1] - 200;
     if (t >= c->gndAt) { c->gndAt = t + 150; c->gndHit = 0; float a[3] = { p[0], p[1] - 2, p[2] }, e[3] = { p[0], p[1] - 300, p[2] }, hh[3]; if (ray_cast(a, e, hh, NULL)) { c->gndHit = 1; c->gndY = hh[1]; } }   // (lag fix 0.3.1: rays a few times a second, not every frame)
@@ -440,13 +461,14 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
         firing=groundRun=0;
         b->why="leaving helicopter attack pass";
     }
-    int dropping = !attack && transport_approach(i, v, team, b->targetFlag, p, c->vx, c->vy, c->vz, t);
-    if (dropping) {
+    int dropping = !attack && !pickup && !covering && transport_approach(i, v, team, b->targetFlag, p, c->vx, c->vy, c->vz, t);
+    if (covering) want=fmaxf(aim[1]+26,ground+22);
+    else if (dropping) {
         b->why = "approaching passenger drop";
         memcpy(aim, g_drop[i].aim, sizeof aim); dist = dist2d(p, aim);
         want = fmaxf(aim[1] + 23, ground + 22);
     } else if (!attack && b->targetFlag >= 0 && dist < 70) want = fmaxf(aim[1] + 25, ground + 25);
-    int airlift = dropping || (c->roofOrder && c->roofOrder == b->targetFlag + 1 && !attack);
+    int airlift = shuttle || dropping || (c->roofOrder && c->roofOrder == b->targetFlag + 1 && !attack);
     int detour = t - h->startAt > 5000 && agl > 10 && (!firing || airlift) && transport_detour(c, p, aim, b->targetFlag, t);
     if (detour) { dist = dist2d(p, aim); want = fmaxf(want, fmaxf(ground + 22, aim[1])); b->why = "flying around building"; }
     float dx = aim[0] - p[0], dz = aim[2] - p[2];
@@ -458,7 +480,7 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
     // (the tester 2026-11-07: door guns only reach one side) A transport with gunners aboard circles a flag it doesn't hold, side on, 50 m out: nose along the circle, a little inward when outside
     // it and outward when inside. Lifting off, the tower check and the height loop are as before.
     int orbit = 0;
-    if (!detour && !dropping && !attack && b->targetFlag >= 0 && b->targetFlag < MAX_CPS && g_fi[b->targetFlag].ok && g_fi[b->targetFlag].owner != team && t - h->startAt > 8000 && dist < (c->orbit ? 150.0f : 110.0f)) {
+    if (!shuttle && !detour && !dropping && !attack && b->targetFlag >= 0 && b->targetFlag < MAX_CPS && g_fi[b->targetFlag].ok && g_fi[b->targetFlag].owner != team && t - h->startAt > 8000 && dist < (c->orbit ? 150.0f : 110.0f)) {
         if (t >= c->orbitAt) { c->orbitAt = t + 1000; c->orbitSide = gun_seat_side(v, c->orbitSide); }
         if (c->orbitSide) {
             float off = 1.5708f + fmaxf(-0.7f, fminf(0.5f, (50.0f - dist) * 0.02f));
@@ -508,6 +530,11 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
         blockedAhead = c->obsBlocked;
         if (blockedAhead) { want = fmaxf(want, top + 20); static unsigned tl; if (tl++ < 20) H->log("heli: %s - something tall ahead (top %.0f): climbing to %.0f", vehicle_name(v), top, want); }
     }
+    // Descend vertically only above the pickup point. Abort if the surface has changed.
+    int landing=pickup && trip->padKnown && !detour && dist<5 && hypotf(c->vx,c->vz)<2.5f &&
+                c->gndHit && fabsf(ground-trip->pad[1])<1.8f;
+    if (landing) { want=ground+1.6f; b->why="landing for pickup"; }
+    if (pickup && !trip->padKnown) want=fmaxf(p[1],ground+25);
     float tiltWant = t - h->startAt < 5000 ? 0 : dist > 80 ? -0.35f : dist > 30 ? -0.35f * (dist - 30) / 50 : 0.05f;
     if (!firing && t - h->startAt >= 5000) tiltWant = fmaxf(-0.5f, fminf(0.22f, -dist * 0.006f + (c->vx * sinf(yaw) + c->vz * cosf(yaw)) * 0.055f));
     if (!firing) tiltWant *= fmaxf(0, 1 - fabsf(yawErr) / 1.5f);   // (AltBotMod: no nose-down while turning hard)
@@ -516,7 +543,7 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
     if (orbit) { float fw = c->vx * sinf(yaw) + c->vz * cosf(yaw); tiltWant = fmaxf(-0.22f, fminf(0.05f, (fw - 12) * 0.03f)); }   // (about 12 m/s round the circle)
     if (fabsf(yawErr) > 1.2f) tiltWant = 0.03f;
     // Settle in both horizontal axes. A turning helicopter can slide sideways while facing the landing point.
-    int hover = (detour || dropping) && dist2d(p, aim) < 85 && t - h->startAt >= 5000;
+    int hover = (detour || dropping || pickup || covering) && dist2d(p, aim) < 85 && t - h->startAt >= 5000;
     float hoverRoll = 0;
     if (hover) {
         float dx = aim[0]-p[0], dz = aim[2]-p[2], length = hypotf(dx,dz);
@@ -525,24 +552,29 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
         tiltWant = fmaxf(-0.33f, fminf(0.30f, -(ax*sinf(yaw) + az*cosf(yaw))*0.026f));
         // Roll on the transport responds slowly. Brake before it builds a sideways oscillation.
         hoverRoll = fmaxf(-0.11f, fminf(0.11f, -(ax*cosf(yaw) - az*sinf(yaw))*0.027f));
-        if (dropping && !detour && length < 42) yawErr = 0;
+        if ((dropping || pickup) && !detour && length < 42) yawErr = 0;
+        if (covering && !detour) {
+            const float *flag=g_fi[trip->flag].pos;
+            const float *from=dist2d(p,flag)<12 ? trip->cover : p;
+            yawErr=wrap_pi(atan2f(flag[0]-from[0],flag[2]-from[2])-trip->side*1.5707963f-yaw);
+        }
     }
     // (the tester 2026-10-29: "helicopters crashed all around - they should go up vertically first") straight up off the pad
     // until 20 m clear of the ground (and near the cruise height) - no nose-down before that
     int climbFirst = 0;
-    if (p[1] < fmaxf(ground + 20, groundRun ? -1e9f : want - 12)) { tiltWant = 0.02f; climbFirst = t - h->startAt < 20000 && !firing; }
+    if (!landing && p[1] < fmaxf(ground + 20, groundRun ? -1e9f : want - 12)) { tiltWant = 0.02f; climbFirst = t - h->startAt < 20000 && !firing; }
     if (blockedAhead && want > p[1] + 3) tiltWant = 0.05f;   // (no flying into it while climbing over)   // (facing well away: hover and turn first - a transport flew off the map nose-first, yaw err 3.0, 2026-10-29)
     // Nose down is limited to 15 degrees, and past that it only pulls up (the tester 2026-11-06: "pitch forward enough to crash")
     // (log 2026-11-07: the flat 15 degree limit held helicopters to 14 m/s all the way across the map) 29 degrees cruising, 40 on an attack run, 15 when low
     float noseLimit = groundRun && agl >= 18 ? -0.7f : agl >= 25 ? -0.5f : -0.26f;
     tiltWant = fmaxf(noseLimit, tiltWant);
     if (pitch < noseLimit - 0.08f) tiltWant = 0.05f;
-    int holdLevel = t - h->startAt < 5000 || climbFirst || p[1] < ground + 20;   // off the pad and until 20 m clear of the ground: straight up and level, no turning
+    int holdLevel = t - h->startAt < 5000 || climbFirst || (!landing && p[1] < ground + 20);   // off the pad and until 20 m clear of the ground: straight up and level, no turning
     if (holdLevel) tiltWant = fmaxf(tiltWant, 0.02f);
     float rollWant = !holdLevel && fabsf(yawErr) > 0.3f ? (yawErr > 0 ? 0.12f : -0.12f) : 0;
     if (hover && !holdLevel && !(blockedAhead && want > p[1] + 3)) rollWant = hoverRoll;
     // Turn with yaw while braking horizontal drift. Hysteresis keeps the nose steady near a tower corner.
-    if (detour || (!orbit && !firing && dist > 18)) {
+    if (detour || (!covering && !orbit && !firing && dist > 18)) {
         if (fabsf(yawErr) > 0.95f) c->pivot = 1;
         if (fabsf(yawErr) < 0.32f) c->pivot = 0;
     } else c->pivot = 0;
@@ -590,7 +622,7 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
     b->pitch = c->sign[1] * u[1];
     b->roll = c->sign[2] * u[2];
     float dy = want - p[1];
-    float climbRate = fmaxf(-4, fminf(8, dy * 0.42f));
+    float climbRate = fmaxf(landing && agl<9 ? -1.5f : -4, fminf(8, dy * 0.42f));
     float thr = t - h->startAt < 4000 ? 1 : fmaxf(0, fminf(1, 0.45f + (climbRate - c->vy) * 0.15f));
     b->fwd = thr;   // EIAThrottle (collective)
     b->heliPilot = 1;
@@ -639,6 +671,7 @@ static int heli_ledge(int i, Bot *b, void *soldier, const float *pos, int team, 
     combat_tick(i, b, soldier, team);
     b->fwd = b->strafe = 0; b->buttons &= ~(BTN_SPRINT | BTN_JUMP); b->action = 0;
     AirDrop *order = drop_order(hv, team, -1, t);
+    if (order && troop_transport(vehicle_name(hv)) && player_in_vehicle(b->player)!=hv) order=NULL;
     if (order) {
         float foot[3];
         if ((t / 250) % 2 == 0 && drop_patch(pos[0], pos[2], order->aim[1], pos[1] - 4, foot) && fabsf(foot[1] - order->aim[1]) < 2.5f && in_area(foot, &g_fi[order->flag], 0.95f)) {
@@ -691,7 +724,7 @@ static int heli_think(int i, Bot *b, void *v, int seat, int team)
             if (seat == 0) { b->fwd = 0.25f; return 1; }
         }
     }
-    // (the tester 2026-11-07: seated gunners stay and use the guns. Only bots riding on the ledge jump over the flag: heli_ledge.)
+    // Only a current order for a deployable seat overrides the gunner controls.
     if (seat > 0) {
         AirDrop *order = drop_order(v, team, seat, t);
         if (order) {
@@ -716,7 +749,18 @@ static int heli_think(int i, Bot *b, void *v, int seat, int team)
     }
     if (vehicle_xf_pick_moving(v, h->lastFwd > 0.5f)) H->log("heli: %s - switched to the transform that moved", vehicle_name(v));
     if (g_heliMode == 1) { heli_probe(i, b, v, t, h); h->lastFwd = b->fwd; return 1; }
-    {   // on the pad: teammates walking up to it - wait for them (up to 15 s); the flight starts fresh after
+    if (troop_transport(vehicle_name(v)) && team>=1 && team<=2) {
+        const float *xf=vehicle_engine_xf(v);
+        if (xf) {
+            shuttle_tick(i,b,v,team,xf+12,t);
+            if (shuttles[i].boarding) {
+                h->startAt=t; h->lastFwd=0; b->heliPilot=1;
+                g_hctl[i].winAt=0;
+                b->why="collecting troops"; b->targetFlag=-1;
+                return 1;
+            }
+        }
+    } else {   // on the pad: teammates walking up to it - wait for them (up to 15 s); the flight starts fresh after
         static ULONGLONG boardAt[MAX_BOTS]; static void *boardVeh[MAX_BOTS];
         if (boardVeh[i] != v) { boardVeh[i] = v; boardAt[i] = t; }
         if (t - boardAt[i] < 20000) {

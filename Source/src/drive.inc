@@ -2352,6 +2352,8 @@ static void vehicle_take_stats(ULONGLONG t)
     }
     at = t + 60000; memset(g_vt, 0, sizeof g_vt);
 }
+static int shuttle_pickup_open(void *v,int team,ULONGLONG t);
+static int troop_transport(const char *name);
 static int vehicle_to_take(int i, const float *pos, const float *target, float *vpOut, const char **nameOut)
 {
     ULONGLONG t = now_ms();
@@ -2406,6 +2408,21 @@ static int vehicle_to_take(int i, const float *pos, const float *target, float *
         if (riders >= 3) continue;
         memcpy(vpOut, kv->pos, 12); *nameOut = kv->name;
         return k;
+    }
+    // Keep approaching an open pickup even after our navigation target becomes the aircraft.
+    int flag=g_bot[i].targetFlag;
+    if (g_heliMode==2 && !bank_mode() && flag>=0 && flag<g_cpCount &&
+        !in_area(pos,&g_fi[flag],1.0f)) {
+        for (int k=0;k<g_knownVehN;k++) {
+            KnownVeh *kv=g_knownVeh+k;
+            if (!kv->occupied || t-kv->seenAt>3000 || t<kv->skipUntil ||
+                !troop_transport(kv->name) || fabsf(pos[1]-kv->pos[1])>3.5f ||
+                dist2d(pos,kv->pos)>40 || (g_bot[i].noVeh==kv->v && t<g_bot[i].noVehUntil) ||
+                !shuttle_pickup_open(kv->v,team,t) || !heli_rideable(k,team,t,target,i)) continue;
+            memcpy(vpOut,kv->pos,12); *nameOut=kv->name;
+            g_bot[i].boardHeli=kv->v; g_bot[i].boardHeliAt=t;
+            return k;
+        }
     }
     float toFlag = dist2d(pos, target);
     if (toFlag < (g_heliMode ? 60 : 80)) { g_vt[2]++; return -1; }

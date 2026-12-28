@@ -13,9 +13,9 @@ static int transport_approach(int i, void *v, int team, int flag, const float *p
     if (t < d->scanAt) return d->active;
     d->scanAt = t + 220; d->releaseAt = 0;
     if (d->issued && t - d->issuedAt > 2000) {
-        // Stay over a high objective for the next rider instead of starting a new orbit.
+        // Keep a shuttle over the checked patch while the remaining troops deploy.
         d->issued = 0;
-        if(high_flag(flag))d->stableAt=0;
+        if (high_flag(flag) || troop_transport(vehicle_name(v))) d->stableAt=0;
         else { d->active = 0; d->retryAt = t + 18000; }
     }
     int deploySeat = -1;

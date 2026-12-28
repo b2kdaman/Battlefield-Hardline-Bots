@@ -1,3 +1,8 @@
+static int troop_transport(const char *name)
+{
+    return name && (strstr(name,"TRANSPORT_HELI") || strstr(name,"HELI_TRANSPORT"));
+}
+
 typedef struct AirDrop {
     void *vehicle;
     int team, flag, seat, active, issued;
