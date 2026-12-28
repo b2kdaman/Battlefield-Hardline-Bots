@@ -30,19 +30,8 @@ static int tdm_hunt(int i, Bot *b, int team, const float *pos)
         hunt->round=roundStarted;hunt->life=b->spawnAt;hunt->player=b->player;
     }
     if (now >= hunt->next || (hunt->valid && dist2d(pos,hunt->goal)<3 && now+1500<hunt->next)) {
-        float contactScore=95;
-        const float *contact=NULL;
-        for (int j=0;j<g_playerCount;j++) {
-            void *player=g_players[j];
-            if (!player_alive_enemy(player,team)) continue;
-            void *body=bot_soldier(player);
-            if (!body) continue;
-            const float *point=soldier_pos(body);
-            float score=dist2d(pos,point)+fabsf(point[1]-pos[1])*2;
-            if (score<contactScore && playarea_inside(point[0],point[2],0)) {
-                contactScore=score;contact=point;
-            }
-        }
+        const float *contact=hunt_contact(i,team,pos,now);
+        if (contact && !playarea_inside(contact[0],contact[2],0)) contact=NULL;
         const float *around=contact?contact:pos;
         unsigned salt=b->seed+(++hunt->attempts)*2654435761u;
         float bearing=contact?atan2f(pos[0]-around[0],pos[2]-around[2]):(salt%628)*0.01f;

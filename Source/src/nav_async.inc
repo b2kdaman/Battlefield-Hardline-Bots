@@ -335,6 +335,7 @@ static void request_advance(NavRequest *q,double deadline)
             static const float driveCost[8]={1.0f,0.5f,1.0f,1.6f,2.5f,12.0f,0.2f,1.0f};   /* 6: driven / scanned road */
             float mul=q->mask?driveCost[q->mask[nb]&7]:(g->flags[nb]&NAV_WATER)?WATER_COST_MUL:
                 roads && roads[nb]==1?0.6f:roads && roads[nb]==2?0.85f:1.0f;
+            if (q->mask) mul+=road_risk(g,nb);
             if(!q->mask && trees && trees[nb]<=TREE_NEAR_DM)mul*=6.0f;
             if(!q->mask && !(g->flags[nb]&NAV_WATER)){   /* Thugbot: keep off walls - next to one x1.6, 2 m x1.25, 4 m x1.1 */
                 static const float kClear[5]={1.6f,1.25f,1.1f,1.0f,1.0f};   /* (x3 next to walls kept bots off narrow bridges and piers - Riptide) */

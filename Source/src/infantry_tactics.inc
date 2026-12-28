@@ -23,6 +23,23 @@ static int fresh_contact(const Fight *f,ULONGLONG t)
     return f->target && f->seenAt && t-f->seenAt<4000;
 }
 
+// Share only locations actually reported by a nearby friendly. A hunt
+// waypoint can outlive the sighting, but it cannot follow a hidden player.
+static const float *hunt_contact(int i,int team,const float *p,ULONGLONG t)
+{
+    const float *best=NULL;
+    float score=95;
+    for (int k=0;k<H->botCount;k++) {
+        Fight *f=&g_fight[k];
+        if (!fresh_contact(f,t) || !g_bot[k].alive || !H->bots[k] ||
+            FIELD(H->bots[k],OFF_PLAYER_TEAM,int)!=team ||
+            (k!=i && dist2d(p,g_bot[k].lastPos)>40)) continue;
+        float cost=dist2d(p,f->threat)+2*fabsf(p[1]-f->threat[1])+(k==i?0:8);
+        if (cost<score) { score=cost; best=f->threat; }
+    }
+    return best;
+}
+
 static int entrenched(const Fight *f,ULONGLONG t)
 {
     return fresh_contact(f,t) && f->visible && t-f->anchorAt>=2600;

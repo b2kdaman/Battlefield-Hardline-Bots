@@ -47,6 +47,7 @@ a{color:var(--acc)}
   <div class="row"><button id="listClips">Match replay</button><select id="clip" aria-label="Recorded minute" hidden></select></div>
   <div class="row" id="replayTools" hidden><button id="playClip">Play</button><input id="frame" type="range" min="0" value="0" aria-label="Replay time"><button id="checkHeight">Check route heights</button></div>
   <output id="clipStatus"></output>
+  <div id="roadStatus" hidden></div>
   <div class="row"><span id="liveStatus" role="status"></span><select id="liveBot" aria-label="Follow a bot" hidden><option value="">Follow a bot</option></select></div>
   <div class="row"><label title="Where vehicles stand when a round starts (the bots save them while a map runs)"><input type="checkbox" id="sVehs" checked><span class="sw" style="background:#ffd43b"></span>Vehicles <span id="vehCount"></span></label><label title="The model name above each vehicle"><input type="checkbox" id="sVehNames">Names</label></div>
   <details id="vehBox"><summary style="cursor:pointer;color:var(--mut)">Vehicle list (click to fly there)</summary><div id="vehList" style="max-height:200px;overflow-y:auto;font-size:12px"></div></details>
@@ -875,6 +876,8 @@ function renderLive(snapshot) {
     $('liveBot').hidden = !available;
     $('liveMap').hidden = !snapshot || available || ![...$('map').options].some(o => o.value === snapshot.map || o.value === snapshot.round);
     clearLive();
+    const driving = available && snapshot.driving;
+    $('roadStatus').hidden = !driving;
     if (!available) {
         lastFollowPoint = null;
         $('liveStatus').textContent = snapshot ? 'Running map · ' + snapshot.map : 'Waiting for the Hardline server…';
@@ -899,6 +902,15 @@ function renderLive(snapshot) {
         dot.scale.y = 0.8;
         groups.live.add(dot);
     };
+    if (driving) {
+        for (const site of driving.sites) marker(site.p, site.repeated ? 0xff3030 : 0xffbd32, 2.4, 1.5, .8);
+        const progress = driving.metres ? Math.round(100 * driving.advance / driving.metres) + '%' : 'n/a';
+        $('roadStatus').textContent = [
+            driving.loops + ' loops', driving.jams + ' jams', driving.recovered + ' recovered',
+            driving.timeouts + ' timed out', driving.repairs + ' reopened',
+            progress + ' net approach per metre', 'Red = repeated, amber = temporary'
+        ].join(' · ');
+    }
     for (const v of snapshot.vehicles) marker(v.p, v.occupied ? 0xefa83a : 0xc4a46c, 1.7, 1.55, 0.75);
     for (const f of snapshot.flags) marker(f.p, liveTeamColor(f.team), 1.8, 2.0);
     for (const b of bots) marker(b.p, liveTeamColor(b.team), b === tracked ? 1.55 : 0.9, b.vehicle ? 2.35 : 1.4, 1, b === tracked);
@@ -946,6 +958,7 @@ $('liveOn').onchange = () => {
     if ($('liveOn').checked) { pauseClip();clipRequest++;recording=[];$('replayTools').hidden=true;$('clipStatus').textContent='';pollLive(liveGeneration); }
     else {
         $('liveBot').hidden = $('liveMap').hidden = $('liveServer').hidden = true;
+        $('roadStatus').hidden = true;
         $('liveStatus').textContent = '';
     }
 };

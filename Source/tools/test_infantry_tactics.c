@@ -76,6 +76,12 @@ static void pair(void)
         f->lastFireAt=2400;
     }
     Fight *f=g_fight; Bot *b=g_bot;
+    assert(hunt_contact(0,1,roster[0].p,2600)==f->threat);
+    assert(!hunt_contact(0,2,roster[0].p,2600));
+    assert(!hunt_contact(0,1,roster[0].p,6600));
+    f->seenAt=0;
+    assert(hunt_contact(0,1,roster[0].p,2600)==g_fight[1].threat);
+    f->seenAt=2500;
     grouped=0; assert(!squad_bound(0,b,f,roster,1,2500));
     grouped=1; f->boundAt=0; walk=0;
     assert(!squad_bound(0,b,f,roster,1,2500));

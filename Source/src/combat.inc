@@ -460,7 +460,7 @@ static void *pick_enemy(int i, Fight *f, void *soldier, int team, float *distOut
     float eye[3] = { p[0], p[1] + 1.6f, p[2] }, yaw = soldier_yaw(soldier);
     ULONGLONG t = now_ms();
     int alert = t - f->hurtAt < 2500 || t < f->alertUntil;
-    if (f->target && (!player_present(f->target) || !player_alive_enemy(f->target,team))) {
+    if (f->target && (!fresh_contact(f,t) || !player_present(f->target) || !player_alive_enemy(f->target,team))) {
         f->target=NULL; f->visible=0; f->lookAt=0;
         f->supportUntil=f->flankUntil=0;
     }
@@ -1328,7 +1328,7 @@ static void aa_tick(int i, Bot *b, void *soldier, int team)
     if (!player_present(g_aa[i].tgt)) { g_aa[i].tgt=NULL; return; }
     void *ev = player_vehicle(g_aa[i].tgt, NULL);
     const float *q = ev ? veh_pos(ev) : NULL;
-    if (!q || t > g_aa[i].until) { g_aa[i].tgt = NULL; return; }
+    if (!q || t > g_aa[i].until || FIELD(g_aa[i].tgt,OFF_PLAYER_TEAM,int)==team) { g_aa[i].tgt = NULL; return; }
     float aim[3] = { q[0], q[1] + (name_is_air(vehicle_name(ev)) ? 0.0f : 1.0f), q[2] }, d = dist2d(eye, aim);
     float block[3];
     if (ray_cast(eye,aim,block,NULL) && dist2d(block,aim)>2.8f) { g_aa[i].tgt=NULL; return; }

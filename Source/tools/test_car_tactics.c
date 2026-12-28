@@ -66,6 +66,16 @@ int main(void)
     }
     assert(d->orders.protectedDrop && dist2d(d->orders.goal,g_drv[1].orders.goal)>13);
     assert(drop_score(20,50,1,1,1)<drop_score(20,50,1,0,1));
+    // Two solo drivers targeting the same flag can also split approaches.
+    memset(g_drv,0,sizeof g_drv); boarded=1;
+    for (int k=0;k<3;k++) {
+        int i=k%2;
+        g_drv[i].veh=g_drv+i;
+        memcpy(b.target,objective,12);
+        car_tactics(i,&b,g_drv+i,g_drv+i,p,1,6000+400*k,0);
+    }
+    assert(d->orders.order==CAR_DROP && g_drv[1].orders.order==CAR_DROP);
+    assert(dist2d(d->orders.goal,g_drv[1].orders.goal)>13);
     reach=0; hp=.15f;
     car_tactics(2,&b,g_drv+2,g_drv+2,p,1,8000,0);
     assert(!g_drv[2].orders.order);

@@ -1,7 +1,7 @@
 // Thugbot brain (included by core.c): what each pseudo-player does in "play" mode.
 //
 //   Conquest (the level has takeable flags): head for the nearest flag the team doesn't own (a per-bot jitter spreads
-//   the team over the nearest few), hold it by milling inside it, then move on. TDM: hunt the nearest enemy.
+//   the team over the nearest few), hold it by milling inside it, then move on. TDM: patrol or search reported contacts.
 //   Routes come from AltBotMod's raycast grid (nav.c), built in the background on the first round of a level and saved
 //   per level; until it is done bots go straight at the target.
 //   Stuck (under 0.8 m of progress in 2 s): back off and strafe, block the grid link it was trying, replan, and record
@@ -577,16 +577,21 @@ static void choose_target(int i, Bot *b, int team, const float *pos)
             return;
         }
     }
-    // TDM (or no flags): the nearest enemy bot.
-    b->targetFlag = -1;
-    float bestD = 1e9f;
-    for (int j = 0; j < H->botCount; j++) {
-        if (j == i || FIELD(H->bots[j], OFF_PLAYER_TEAM, int) == team) continue;
-        void *s = bot_soldier(H->bots[j]);
-        if (!s) continue;
-        float d = dist2d(pos, soldier_pos(s));
-        if (d < bestD) { bestD = d; memcpy(b->target, soldier_pos(s), sizeof b->target); }
+    // No reported contact or learned hotspot. Patrol without reading
+    // positions of unseen enemies, including while the grid is rebuilding.
+    b->targetFlag=-1;
+    static ULONGLONG patrolUntil[MAX_BOTS];
+    static float patrol[MAX_BOTS][3];
+    ULONGLONG t0=now_ms();
+    if (t0<patrolUntil[i] && patrolUntil[i]>roundStarted+9000 &&
+        dist2d(pos,patrol[i])>=4 && dist2d(pos,patrol[i])<60) {
+        memcpy(b->target,patrol[i],12); return;
     }
+    float angle=(float)((b->seed+t0/9000*137)%628)*.01f;
+    b->target[0]=pos[0]+24*sinf(angle);
+    b->target[1]=pos[1];
+    b->target[2]=pos[2]+24*cosf(angle);
+    memcpy(patrol[i],b->target,12); patrolUntil[i]=t0+9000;
 }
 
 // ---- combat: face the nearest enemy in sight (60 m, chest-to-chest ray) and fire ----

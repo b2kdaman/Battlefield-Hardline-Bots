@@ -20,7 +20,14 @@ static int car_drop(int i,CarOrders *c,const float *p,const float *flag,int comp
         if (j!=i && g_drv[j].veh && o->team==c->team && o->flag==c->flag &&
             o->order==CAR_DROP && t<o->until) others++;
     }
-    if (!others && !c->hasCrew) return 0;
+    if (!others && !c->hasCrew) {
+        for (int j=0;j<H->botCount;j++) {
+            CarOrders *o=&g_drv[j].orders;
+            if (j!=i && g_drv[j].veh && o->team==c->team && o->flag==c->flag &&
+                t<o->scanAt+1000) { others++; break; }
+        }
+        if (!others) return 0;
+    }
     for (int k=0;k<5;k++) {
         float a=angle+(k%2?1:-1)*((k+1)/2)*.74f;
         float want[]={flag[0]+20*sinf(a),flag[1],flag[2]+20*cosf(a)}, q[3];

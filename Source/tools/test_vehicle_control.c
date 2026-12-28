@@ -117,6 +117,20 @@ static void detours(void)
     nav_set_road_risk(&g,road,risk);
     int detour=nav_find_path(&g,NULL,0,0,4,12,0,4,out,32);
     assert(detour>1 && out[3*detour-3]==12 && out[3*detour-1]==4);
+    // Splitting a straight route at the hazard is insufficient. The
+    // queued planner must actually leave the hazardous row, like sync A*.
+    for (int k=0;k<detour;k++) assert(out[3*k]!=6 || out[3*k+2]!=4);
+    nav_set_path_owner(3);
+    assert(!nav_find_path(&g,NULL,0,0,4,12,0,4,out,32));
+    for (int k=0;k<100 && nav_pending_paths();k++) nav_process_paths(5);
+    detour=nav_find_path(&g,NULL,0,0,4,12,0,4,out,32);
+    assert(detour>1 && out[3*detour-3]==12 && out[3*detour-1]==4);
+    int changedRow=0;
+    for (int k=0;k<detour;k++) {
+        assert(out[3*k]!=6 || out[3*k+2]!=4);
+        if (out[3*k+2]!=4) changedRow=1;
+    }
+    assert(changedRow);
     nav_set_road_risk(NULL,NULL,NULL);
     nav_set_path_owner(1); nav_set_vehicle_width(.8f);
     nav_set_vehicle_avoid(p,1); nav_add_vehicle_avoid(jam,1.5f);

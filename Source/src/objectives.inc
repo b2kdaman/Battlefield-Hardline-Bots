@@ -386,15 +386,10 @@ static int objective_flags(int i, Bot *b, int team, const float *pos)
 
 static int objective_hunt(int i, Bot *b, int team, const float *pos)
 {
-    (void)i;
-    float bestScore = 1e9f; int found = 0;
-    for (int j = 0; j < g_playerCount; j++) {
-        if (!player_alive_enemy(g_players[j], team)) continue;
-        const float *q = soldier_pos(bot_soldier(g_players[j]));
-        float score = dist2d(pos, q) + (float)((b->seed * 2654435761u + (unsigned)j * 40503u) % 50);
-        if (score < bestScore) { bestScore = score; memcpy(b->target, q, 12); found = 1; }
-    }
-    if (!found && g_learn && g_learn->nHeat) {   // nobody alive: where the fighting usually is
+    const float *contact=hunt_contact(i,team,pos,now_ms());
+    int found=contact!=NULL;
+    if (contact) memcpy(b->target,contact,12);
+    if (!found && g_learn && g_learn->nHeat) {   // search past fighting when there is no sighting
         int k = (int)((b->seed + now_ms() / 20000) % (unsigned)g_learn->nHeat);
         b->target[0] = g_learn->heat[k].cx * 10.0f + 5; b->target[2] = g_learn->heat[k].cz * 10.0f + 5; b->target[1] = pos[1];
         found = 1;
