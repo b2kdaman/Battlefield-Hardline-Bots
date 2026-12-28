@@ -126,13 +126,7 @@ static void heli_deepscan(void *v, const float *ground, float agl)
 #define HELI_CRUISE_UP 35.0f
 static int g_heliFlip = 0;   // "heliflip 1": each axis may correct its sign once. Off: a bad reading flipped yaw 1 s into a flight and it spun in (2026-11-06)
 // A drop is issued to this aircraft's riders only while it holds over a checked surface.
-typedef struct AirDrop {
-    void *vehicle;
-    int team, flag, seat, active, issued;
-    float aim[3];
-    ULONGLONG scanAt, started, retryAt, stableAt, releaseAt;
-} AirDrop;
-static AirDrop g_drop[MAX_BOTS];
+#include "airlift.inc"
 static struct { void *vehicle, *player; ULONGLONG at; } g_ledgeRider[MAX_BOTS];
 typedef struct DropRider {
     void *player, *soldier;
@@ -148,50 +142,6 @@ static void airlift_reset(void)
     memset(g_descent, 0, sizeof g_descent);
     memset(g_ledgeRider, 0, sizeof g_ledgeRider);
     memset(g_airAt, 0, sizeof g_airAt);
-}
-
-static int drop_floor(float x, float z, float y, float top, float tolerance, float *floorY)
-{
-    float a[3] = {x, top, z}, end[3] = {x, y - tolerance - 0.5f, z}, hit[3], normal[3];
-    if (!ray_cast(a, end, hit, normal) || normal[1] < 0.80f || fabsf(hit[1] - y) > tolerance) return 0;
-    *floorY = hit[1];
-    return 1;
-}
-
-static int drop_patch(float x, float z, float y, float top, float *point)
-{
-    static const float edge[][2] = {{3,3},{-3,3},{3,-3},{-3,-3}};
-    float floorY, sample;
-    if (!drop_floor(x, z, y, top, 7.5f, &floorY)) return 0;
-    for (int k = 0; k < 4; k++)
-        if (!drop_floor(x + edge[k][0], z + edge[k][1], floorY, top, 1.4f, &sample) || fabsf(sample-floorY) > 1.4f) return 0;
-    point[0] = x; point[1] = floorY; point[2] = z;
-    return 1;
-}
-
-static int drop_site(const FlagInfo *flag, float *point)
-{
-    // Search out from the flag. Its marker can sit under rooftop equipment or beside the edge.
-    static const int direction[][2] = {{1,0},{-1,0},{0,1},{0,-1},{1,1},{-1,1},{1,-1},{-1,-1}};
-    float radius = fminf(26, flag->radius * 0.85f);
-    // Prefer the capture floor to an elevated penthouse roof.
-    for (int ring=0;ring<=6 && ring*2.5f<=radius;ring++) {
-        float r=ring*2.5f;
-        for (int k=0;k<(ring?12:1);k++) {
-            float a=k*0.523599f;
-            if (drop_patch(flag->pos[0]+r*sinf(a),flag->pos[2]+r*cosf(a),
-                flag->pos[1],flag->pos[1]+48,point) && fabsf(point[1]-flag->pos[1])<2.0f) return 1;
-        }
-    }
-    if (drop_patch(flag->pos[0], flag->pos[2], flag->pos[1], flag->pos[1] + 48, point)) return 1;
-    for (float r = fminf(5, radius); r <= radius; r += 5) {
-        for (int k = 0; k < 8; k++) {
-            float step = k < 4 ? r : 0.7071f * r;
-            if (drop_patch(flag->pos[0] + step * direction[k][0], flag->pos[2] + step * direction[k][1],
-                           flag->pos[1], flag->pos[1] + 48, point)) return 1;
-        }
-    }
-    return 0;
 }
 
 static int high_flag(int flag)
@@ -221,61 +171,17 @@ static AirDrop *drop_order(void *v, int team, int seat, ULONGLONG t)
     for (int j = 0; j < H->botCount; j++) {
         AirDrop *d = &g_drop[j];
         if (H->bots[j] && d->vehicle == v && d->active && d->team == team && d->releaseAt && t - d->releaseAt < 350 &&
-            (seat < 0 || seat == d->seat) && g_fi[d->flag].owner != team) {
+            (seat < 0 || seat == d->seat) && d->flag>=0 && d->flag<g_cpCount && g_fi[d->flag].ok && g_fi[d->flag].owner != team) {
             int pilotSeat = -1;
-            if (player_vehicle(H->bots[j], &pilotSeat) == v && pilotSeat == 0) return d;
+            const float *p=veh_pos(v);
+            if (p && player_vehicle(H->bots[j], &pilotSeat)==v && pilotSeat==0 &&
+                drop_release_safe(d,p,0,0,0)) return d;
         }
     }
     return NULL;
 }
 
-static int drop_release_safe(const AirDrop *d, const float *p, float vx, float vy, float vz)
-{
-    float height = p[1] - d->aim[1], foot[3];
-    if (height < 13 || height > 40 || hypotf(vx, vz) > 5 || fabsf(vy) > 4 || dist2d(p, d->aim) > 8) return 0;
-    // Start below the fuselage. Check both the present and projected touchdown columns.
-    for (int step = 0; step <= 1; step++) {
-        if (!drop_patch(p[0] + step * 1.2f * vx, p[2] + step * 1.2f * vz, d->aim[1], p[1] - 5, foot) ||
-            fabsf(foot[1] - d->aim[1]) > 2.5f || !in_area(foot, &g_fi[d->flag], 0.9f)) return 0;
-        if (fabsf(vx) + fabsf(vz) < 0.1f) break;
-    }
-    return 1;
-}
-
-static int transport_approach(int i, void *v, int team, int flag, const float *p,
-                              float vx, float vy, float vz, ULONGLONG t)
-{
-    AirDrop *d = &g_drop[i];
-    if (d->vehicle != v || d->flag != flag || d->team != team) {
-        memset(d, 0, sizeof *d); d->vehicle = v; d->flag = flag; d->team = team;
-    }
-    if (flag < 0 || flag >= g_cpCount || !g_fi[flag].ok || g_fi[flag].owner == team) {
-        d->active = 0; d->releaseAt = 0; return 0;
-    }
-    if (t < d->scanAt) return d->active;
-    d->scanAt = t + 220; d->releaseAt = 0;
-    if (d->issued && t - d->stableAt > 2000) {
-        // Stay over a high objective for the next rider instead of starting a new orbit.
-        d->issued = 0;
-        if(high_flag(flag))d->stableAt=0;
-        else { d->active = 0; d->retryAt = t + 18000; }
-    }
-    int deploySeat = -1;
-    if (t < d->retryAt || dist2d(p, g_fi[flag].pos) > (d->active ? 200 : 140) ||
-        !drop_manifest(v, team, t, high_flag(flag), &deploySeat)) { d->active = 0; d->stableAt = 0; return 0; }
-    if (!d->issued) d->seat = deploySeat;
-    if (!d->active) {
-        d->retryAt = t + 2000;
-        if (!drop_site(&g_fi[flag], d->aim)) return 0;
-        d->retryAt = 0; d->active = 1; d->started = t; d->stableAt = 0;
-        H->log("airlift: %s approaching flag %d at %.0f %.0f %.0f", vehicle_name(v), flag, d->aim[0], d->aim[1], d->aim[2]);
-    }
-    if (t - d->started > 55000) { d->active = 0; d->retryAt = t + 18000; return 0; }
-    if (!drop_release_safe(d, p, vx, vy, vz)) { d->stableAt = 0; return 1; }
-    if (!d->stableAt) d->stableAt = t;
-    if (t - d->stableAt >= 450) { d->releaseAt = t; d->issued = 1; }
-    return 1;
-}
+#include "airlift_approach.inc"
 
 static void prepare_descent(int i, Bot *b, const AirDrop *d, ULONGLONG t)
 {
@@ -353,7 +259,7 @@ static void drop_followup(int i, ULONGLONG t)
 }
 
 static int gun_seat_side(void *v, int prev);   // gunner_heli.inc
-typedef struct HeliCtl { void *gunTarget; ULONGLONG gunSince,gunClear; int pivot, detourFlag, detourSide; float detour[3]; ULONGLONG courseAt, detourUntil; int roofOrder; ULONGLONG roofCheckAt; int orbit, orbitSide; ULONGLONG orbitAt; ULONGLONG breakUntil, gndAt, obsAt, scanAt; int gndHit, obsBlocked; float gndY, obsTop; void *tgt; float rateYaw, yawRate; ULONGLONG rateAt; float sign[3], acc[3], prev[3]; ULONGLONG winAt, lastAt; float lastY, vy, lastX, lastZ, vx, vz; int flips[3]; } HeliCtl;
+typedef struct HeliCtl { int driftBlocked; void *gunTarget; ULONGLONG gunSince,gunClear; int pivot, detourFlag, detourSide; float detour[3]; ULONGLONG courseAt, detourUntil; int roofOrder; ULONGLONG roofCheckAt; int orbit, orbitSide; ULONGLONG orbitAt; ULONGLONG breakUntil, gndAt, obsAt, scanAt; int gndHit, obsBlocked; float gndY, obsTop; void *tgt; float rateYaw, yawRate; ULONGLONG rateAt; float sign[3], acc[3], prev[3]; ULONGLONG winAt, lastAt; float lastY, vy, lastX, lastZ, vx, vz; int flips[3]; } HeliCtl;
 static HeliCtl g_hctl[MAX_BOTS];
 typedef struct AttackPass {
     void *vehicle;
@@ -596,6 +502,8 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
             if (flight_lane_clear(p,course,distance) && (sp < 2 || flight_lane_clear(p,dirs[3],stopping)))
                 blockedAhead = 0;
         }
+        c->driftBlocked=!attack && sp>3 && agl>12 &&
+            !flight_lane_clear(p,atan2f(c->vx,c->vz),fminf(65,sp*sp/7+5));
         c->obsBlocked = blockedAhead; c->obsTop = top; }
         blockedAhead = c->obsBlocked;
         if (blockedAhead) { want = fmaxf(want, top + 20); static unsigned tl; if (tl++ < 20) H->log("heli: %s - something tall ahead (top %.0f): climbing to %.0f", vehicle_name(v), top, want); }
@@ -644,6 +552,10 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
         tiltWant = fmaxf(-0.20f, fminf(0.22f, forward*0.05f));
         rollWant = fmaxf(-0.18f, fminf(0.18f, lateral*0.05f));
         b->why = "yawing onto flight path";
+    }
+    if (!attack && !holdLevel && c->driftBlocked && hypotf(c->vx,c->vz)>2) {
+        flight_brake(yaw,c->vx,c->vz,&tiltWant,&rollWant);
+        b->why="braking helicopter drift";
     }
     int recovering = airlift && (fabsf(roll) > 0.50f || fabsf(pitch) > 0.65f || c->vy < -11);
     if (recovering) { tiltWant = rollWant = yawErr = 0; }
