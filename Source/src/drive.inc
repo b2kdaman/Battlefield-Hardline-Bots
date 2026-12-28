@@ -55,7 +55,7 @@ typedef struct Drive {
     float merge[3];ULONGLONG mergeUntil;
     float rideStart[3];
     float lastSteer; ULONGLONG cornerUntil; float corner[3], outgoing; ULONGLONG junctionLogAt; int trustLogged; int exitDone, exitOn, exitDir, reposition, repositionTries; ULONGLONG exitAt, exitProbeAt; float exitPos[3], exitTurn; int finalRun, approachRetries, approachFlag; float blockedApproach[3], failedStart[3]; ULONGLONG retryStartUntil; ULONGLONG rearAt; float rearRoom; ULONGLONG finalAt, finalChkAt; float finalPos[3]; ULONGLONG noMaskSince, navWaitAt; int checkedFront, yield; ULONGLONG cruiseAt; unsigned cruiseLeg; float lastLeg[3]; ULONGLONG startAt, lookAt, edgeAt; float freeC, freeL, freeR; void *veh; ULONGLONG progressAt, reverseUntil, stoppedSince, exitFrom, noRouteSince, traceAt; float progressPos[3], reverseTurn, roadGoal[3], planGoal[3]; int stuck; ULONGLONG turnAroundAt; float stuckYaw; int xfRejected;
-                       float motionYawPos[3], stYaw, stTurn; int lastSign, xfKey, stN; ULONGLONG signAt, stAt; float lastFwd, motionPos[3], motionYaw, matrixOff, avoidTurn; ULONGLONG yieldSince; ULONGLONG motionPosAt, motionAt; int motionN; int onNet, onLine, queueing, turningAround; float netGoal[3], cross, queueGap, footAhead, speed, speedPos[3], prevErr; ULONGLONG speedAt, queueAt, queueSince, blockStillSince, passUntil, laneUntil; int crewOut; } Drive;
+                       float motionYawPos[3], stYaw, stTurn; int lastSign, xfKey, stN; ULONGLONG signAt, stAt; float lastFwd, motionPos[3], motionYaw, matrixOff, avoidTurn; ULONGLONG yieldSince; ULONGLONG motionPosAt, motionAt; int motionN; int onNet, onLine, queueing, turningAround; float netGoal[3], cross, queueGap, queueLead, footAhead, speed, speedPos[3], prevErr; ULONGLONG speedAt, queueAt, queueSince, blockStillSince, passUntil, laneUntil; int crewOut; } Drive;
 static Drive g_drv[MAX_BOTS];
 // (On foot: the next time it sits in any vehicle is a new drive. Getting back into the same car kept exitFrom set: it got straight out again.)
 static void vehicle_onfoot_reset(int i) { g_drv[i].veh = NULL; }
@@ -1111,6 +1111,7 @@ static int drive_leave_slot(Bot *b, Drive *d, void *v, const float *vp, ULONGLON
     return 1;
 }
 
+#include "drive_speed.inc"
 static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
 {
     ULONGLONG t = now_ms();
@@ -1560,7 +1561,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
     }
     if (t < d->reverseUntil) { b->fwd = -1; b->turn = sideWalls ? 0 : strictNet && !d->turningAround ? d->reverseTurn * 0.25f : d->reverseTurn; d->progressAt = t; memcpy(d->progressPos, vp, 12); return 1; }
     d->turningAround = 0;
-    if (d->queueing) { b->fwd = d->speed > 2.5f && (t / 250) % 2 ? -0.5f : 0; b->turn = 0; return 1; }   // waiting its turn
+    if (d->queueing) { b->fwd = d->speed > 2.5f ? -1.f : 0; b->turn = 0; return 1; }   // waiting its turn
     // The way on is behind the car: a three-point turn (back up turning, then forwards) rather than circling forwards
     // into the kerb (cars stood with the route behind them, err 2.2 - 2.3).
     if (fabsf(err) > 2.2f && t > d->turnAroundAt && t - d->startAt > 2500 && (veh_xf_trusted(v) || (d->motionAt && t - d->motionAt < 1500))) {   // (only with a fresh heading)
@@ -1602,23 +1603,19 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
     if (d->motionAt && b->npts && b->wp < b->npts) {   // a top speed, less before a bend, behind someone, off the line (held by coasting and brake taps: partial throttle does nothing)
         const char *vn2 = vehicle_name(v);
         float vmax = strstr(vn2, "MOTORCYCLE") ? 20.0f : 16.0f;
-        float bend = 0, along = dist2d(vp, &b->path[b->wp * 3]), prevA = atan2f(b->path[b->wp * 3] - vp[0], b->path[b->wp * 3 + 2] - vp[2]);
-        float look = fmaxf(30.0f, d->speed * 3.0f), bendAt = 0, vwant = vmax;
-        for (int q = b->wp + 1; q < b->npts && along < look; q++) {
-            const float *p0 = &b->path[(q - 1) * 3], *p1 = &b->path[q * 3];
-            float a1 = atan2f(p1[0] - p0[0], p1[2] - p0[2]), turnQ = fabsf(wrap_pi(a1 - prevA));
-            float corner = turnQ > 1.9f ? 3.0f : turnQ > 1.0f ? 4.5f : turnQ > 0.5f ? 8.0f : vmax;
-            float limit = sqrtf(corner * corner + 5.0f * fmaxf(0, along - 3.0f));
-            if (limit < vwant) { vwant = limit; bend = turnQ; bendAt = along; }
-            prevA = a1; along += dist2d(p0, p1);
-        }
+        float bend, bendAt;
+        float vwant = drive_bend_limit(vp, b->path + 3*b->wp, b->npts - b->wp,
+                                       d->speed, vmax, &bend, &bendAt);
         if (bend > 1.0f && t >= d->junctionLogAt) { d->junctionLogAt = t + 4000; static unsigned jl; if (jl++ < 200) H->log("junction: %s - a %.0f degree turn %.0f m ahead at %.1f m/s, slowing to %.0f", (char *)b->player + OFF_PLAYER_NAME, bend * 57.3f, bendAt, d->speed, vwant); }
         if (fabsf(err) > 1.0f) vwant = fminf(vwant, 6.0f);
-        if (strictNet && d->queueGap < 26) vwant = fminf(vwant, fmaxf(0.0f, (d->queueGap - 9) * 0.7f));
+        int following = strictNet && d->queueGap <= DRIVE_QUEUE_REACH;
+        float followLimit = following ? drive_follow_limit(d->queueGap, d->speed, d->queueLead) : vmax;
+        vwant = fminf(vwant, followLimit);
         if (strictNet && d->cross > 3) vwant = fminf(vwant, d->cross > 8 ? 7.0f : 11.0f);
         if (strictNet && d->footAhead < 10) vwant = fminf(vwant, 5.0f);
         if (d->freeC < 13.5f) vwant = fminf(vwant, d->freeC < 6 ? fmaxf(3.0f, d->freeC * 0.8f) : 8.0f);
-        if (d->speed > vwant + (bend > 1.0f ? 0.9f : 3.0f)) b->fwd = (t / 200) % 2 && d->speed > 2.5f ? -0.6f : 0;
+        if (following && d->speed > followLimit + 2.f && d->speed > 2.5f) b->fwd = -1.f;
+        else if (d->speed > vwant + (bend > 1.0f || following ? 0.9f : 3.0f)) b->fwd = (t / 200) % 2 && d->speed > 2.5f ? -0.6f : 0;
         else if (d->speed > vwant) b->fwd = 0;
     }
     // Ground check 6 and 10 m ahead, every 150 ms (from earlier development code; the tester 2026-11-05: "drove next to the bridge into the water").
@@ -1763,7 +1760,7 @@ static float route_gap(const Bot *b, const float *from, const float *q, float si
     }
     return -1;
 }
-// Waiting its turn (from earlier development code): the nearest vehicle on the route ahead within 30 m. The driver stops 9 m behind it.
+// Waiting its turn (from earlier development code): the nearest vehicle on the route ahead within 38 m. The driver stops 9 m behind it.
 // Two that each have the other on their route: the lower bot number goes, a human always. Coming straight at each other:
 // both keep right and pass. One ahead that has not moved for 20 s (an empty parked one: 5 s) is passed by steering round it.
 static int bypass_blocked(const float *a,const float *z,const float *block,float radius)
@@ -1827,7 +1824,7 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
 {
     const float *block=NULL;
     float gap = 99, blockSpeed = 0; int parked = 0, wasQueueing = d->queueing;
-    d->queueGap = 99; d->queueing = 0;
+    d->queueGap = 99; d->queueLead = 0; d->queueing = 0;
     if (!g_vehQueue || !d->onNet || !b->npts || b->wp >= b->npts || t < d->passUntil) { d->queueSince = d->blockStillSince = 0; return; }
     float side = 3.0f;
     for (int j = 0; j < g_playerCount; j++) {
@@ -1836,24 +1833,27 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
         int seat2 = -1; void *v2 = player_vehicle(pl, &seat2);
         if (!v2 || v2 == v || seat2 != 0) continue;
         const float *q = veh_pos(v2);
-        if (!q || dist2d(vp, q) > 34) continue;
-        float g = route_gap(b, vp, q, side, 30);
+        if (!q || dist2d(vp, q) > DRIVE_QUEUE_REACH + 2) continue;
+        float g = route_gap(b, vp, q, side, DRIVE_QUEUE_REACH);
         if (g < 0) continue;
         int ob = -1; for (int o = 0; o < H->botCount; o++) if (H->bots[o] == pl) ob = o;
         float w[2]; veh_velocity(v2, q, t, w);
         float sp2 = sqrtf(w[0] * w[0] + w[1] * w[1]), dd = dist2d(vp, q);
-        int mutual = ob >= 0 && g_drv[ob].veh == v2 && g_bot[ob].npts && g_bot[ob].wp < g_bot[ob].npts && route_gap(&g_bot[ob], q, vp, side, 30) >= 0;
+        int mutual = ob >= 0 && g_drv[ob].veh == v2 && g_bot[ob].npts && g_bot[ob].wp < g_bot[ob].npts && route_gap(&g_bot[ob], q, vp, side, DRIVE_QUEUE_REACH) >= 0;
         int comingAtMe = dd > 0.5f && sp2 > 1.0f && w[0] * (vp[0] - q[0]) / dd + w[1] * (vp[2] - q[2]) / dd > 0.7f * sp2;
         if (comingAtMe || (mutual && i < ob)) { if (g < 24) d->laneUntil = t + 1500; continue; }
-        if (g < gap) { gap = g; block=q; blockSpeed = sp2; parked = 0; }
+        if (g < gap) {
+            gap = g; block = q; blockSpeed = sp2; parked = 0;
+            float away = (w[0]*(q[0]-vp[0]) + w[1]*(q[2]-vp[2])) / fmaxf(dd, .5f);
+            d->queueLead = fmaxf(0, fminf(away, d->speed));
+        }
     }
     for (int k = 0; k < g_knownVehN; k++) {
         KnownVeh *kv = &g_knownVeh[k];
-        if (kv->v == v || kv->occupied || t - kv->seenAt > 3000 || dist2d(vp, kv->pos) > 26 || name_is_air(kv->name)) continue;
-        float g = route_gap(b, vp, kv->pos, 2.2f, 22);
-        if (g >= 0 && g < gap) { gap = g; block=kv->pos; blockSpeed = 0; parked = 1; }
+        if (kv->v == v || kv->occupied || t - kv->seenAt > 3000 || dist2d(vp, kv->pos) > DRIVE_QUEUE_REACH + 2 || name_is_air(kv->name)) continue;
+        float g = route_gap(b, vp, kv->pos, 2.2f, DRIVE_QUEUE_REACH);
+        if (g >= 0 && g < gap) { gap = g; block=kv->pos; blockSpeed = 0; parked = 1; d->queueLead = 0; }
     }
-    d->queueGap = gap;
     // Yield before converging paths reach the same lane, including garage exits.
     for(int j=0;j<H->botCount;j++){
         Bot *other=g_bot+j;Drive *lead=g_drv+j;
@@ -1867,12 +1867,12 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
             float theirs=route_gap(other,here,merge,2.4f,24);
             if(theirs<0 || (theirs>mine-3 && (theirs>mine+3 || j>i)))continue;
             if(lead->queueing && t-lead->queueSince>4000)continue;
-            if(mine<gap){gap=mine;block=here;blockSpeed=lead->speed;parked=0;}
+            if(mine<gap){gap=mine;block=here;blockSpeed=lead->speed;parked=0;d->queueLead=0;}
             break;
         }
     }
     d->queueGap=gap;
-    if (gap >= 11.5f) { d->queueSince = d->blockStillSince = 0; return; }
+    if (gap >= (wasQueueing ? 13.f : 11.5f)) { d->queueSince = d->blockStillSince = 0; return; }
     if (blockSpeed > 1.5f) d->blockStillSince = 0; else if (!d->blockStillSince) d->blockStillSince = t;
     if (d->blockStillSince && t - d->blockStillSince > (parked ? 5000u : 20000u)) {
         if(block && drawn_bypass(b,vp,block,drive_yaw(d,v,t))){

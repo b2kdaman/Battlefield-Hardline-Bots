@@ -592,7 +592,20 @@ static int nearest_node(const NavGrid *g, float x, float y, float z)
 
 // True if walking straight from node a to cell of node b stays on connected nodes (for string pulling).
 static int recent_walk_loop(const NavGrid *g,int node);
-static int straight_walkable(const NavGrid *g, int a, int b)
+// Search and smoothing must agree about diagonals. One open side is
+// sufficient (Subway). Only the traversed cells need to be on the road:
+// requiring a full vehicle footprint beside them cuts narrow roads in two.
+static int route_step(const NavGrid *g, int node, int d)
+{
+    int next = step_node(g, node, d);
+    if (next < 0 || (g_pathMask && !g_pathMask[next])) return -1;
+    if ((d & 1) && step_node(g, node, (d + 7) & 7) < 0 &&
+                   step_node(g, node, (d + 1) & 7) < 0) return -1;
+    return next;
+}
+
+static float foot_penalty(const NavGrid *g, int n, double t);
+static int straight_walkable_at(const NavGrid *g, int a, int b, double footTime)
 {
     int bc = b / L;
     int x = (a / L) % g->w, z = (a / L) / g->w, x1 = bc % g->w, z1 = bc / g->w, node = a;
@@ -603,17 +616,23 @@ static int straight_walkable(const NavGrid *g, int a, int b)
         if (e2 < dx) { err += dx; mz = sz; }
         int d;
         for (d = 0; d < 8; d++) if (kDir[d][0] == mx && kDir[d][1] == mz) break;
-        node = step_node(g, node, d);
-        if (node < 0 || (g_pathMask && !g_pathMask[node])) return 0;
+        node = route_step(g, node, d);
+        if (node < 0) return 0;
         // Never smooth a detour back across the same failed floor cells.
         // Adjacent A* edges remain available through mandatory doorways.
-        if(!g_pathMask && node!=b && recent_walk_loop(g,node))return 0;
+        if (!g_pathMask && node != b &&
+            (footTime > 0 ? foot_penalty(g,node,footTime) > 0 : recent_walk_loop(g,node))) return 0;
         if (g_pathMask && g_pathMask[node] == 5 && node != b) return 0;   // no short cut past a tree trunk
         if (!g_pathMask && TREE_DIST(g) && TREE_DIST(g)[node] <= TREE_NEAR_DM && node != b) return 0;
         x += mx;
         z += mz;
     }
     return node == b;
+}
+
+static int straight_walkable(const NavGrid *g, int a, int b)
+{
+    return straight_walkable_at(g, a, b, 0);
 }
 
 // A soldier is ~0.8 m wide: test the centre line and lines offset BODY_HALF_WIDTH to each side, at knee and chest height.
@@ -650,9 +669,12 @@ int nav_segment_clear(NavRayFn ray, const float *a, const float *b)
     if (len < 0.01f) return 1;
     if(g_pathMask && g_vehicleAvoid[3]>0){
         float t=((g_vehicleAvoid[0]-a[0])*dx+(g_vehicleAvoid[2]-a[2])*dz)/(len*len);
-        t=fmaxf(0,fminf(1,t));
-        if(vehicle_avoids_point(a[0]+t*dx,a[1]+t*(b[1]-a[1]),a[2]+t*dz))return 0;
+        // A driver already inside the radius may move away, even if the
+        // first grid step does not take it all the way out.
+        t=fminf(1,t);
+        if(t>0 && vehicle_avoids_point(a[0]+t*dx,a[1]+t*(b[1]-a[1]),a[2]+t*dz))return 0;
     }
+    if (!ray) return 1;  // Grid-only plans still respect the temporary vehicle exclusion.
     float half = g_pathMask ? g_vehicleWidth : BODY_HALF_WIDTH;
     float sx = -dz / len * half, sz = dx / len * half;
     const float heights[3] = {KNEE_HEIGHT, CHEST_HEIGHT, 0.35f};   // (vehicles also low: gabion corners, kerbs)
@@ -672,6 +694,33 @@ static void node_pos(const NavGrid *g, int node, float *out)
     out[1] = g->height[node];
 }
 
+// A diagonal edge can clip a stopped vehicle even when both nodes
+// are outside the exclusion. Test the same segment during A* and smoothing.
+static int vehicle_edge_in_jam(const NavGrid *g, int from, int to)
+{
+    if (!g_pathMask || g_vehicleAvoid[3] <= 0) return 0;
+    float a[3], b[3];
+    node_pos(g, from, a);
+    node_pos(g, to, b);
+    return !nav_segment_clear(NULL, a, b);
+}
+
+static int route_shortcut(const NavGrid *g, NavRayFn ray, const int *nodes,
+                          int anchor, int end, const float *from, double footTime)
+{
+    // Before the first waypoint the source is already on the start cell.
+    // A clear physics ray alone can span water, a median or an open stairwell.
+    int start = anchor < 0 ? 0 : anchor;
+    if (!straight_walkable_at(g, nodes[start], nodes[end], footTime)) return 0;
+    if (!g_pathMask) {
+        for (int k = anchor + 1; k <= end; ++k)
+            if (fabsf(g->height[nodes[k]] - from[1]) > 1.25f) return 0;
+    }
+    float to[3];
+    node_pos(g, nodes[end], to);
+    return nav_segment_clear(ray, from, to);
+}
+
 #include "fixed_walls.inc"
 
 // Walkable ground near (x, y, z) (same cell rules as path planning). Returns 1 and the ground point in out.
@@ -688,7 +737,7 @@ int nav_direct_route(const NavGrid *g,NavRayFn ray,const float *from,const float
     if(!g || !from || !to || !isfinite(from[0]) || !isfinite(from[1]) || !isfinite(from[2]) ||
        !isfinite(to[0]) || !isfinite(to[1]) || !isfinite(to[2]))return 0;
     int a=nearest_node(g,from[0],from[1],from[2]),b=nearest_node(g,to[0],to[1],to[2]);
-    return a>=0 && b>=0 && straight_walkable(g,a,b) && (!ray || nav_segment_clear(ray,from,to));
+    return a>=0 && b>=0 && straight_walkable(g,a,b) && nav_segment_clear(ray,from,to);
 }
 
 // Links blocked where a bot got stuck come back after NAV_BLOCK_MS: a block is a guess, and on Seine one on the only
@@ -1573,12 +1622,8 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
         stamp[cur] = curStamp + 1;
         if (++closedCount > maxExpanded) break;   // unreachable goals would otherwise search the whole grid
         for (int d = 0; d < 8; d++) {
-            int nb = step_node(g, cur, d);
-            if (nb < 0 || (g_pathMask && !g_pathMask[nb])) continue;
-            if(g_pathMask && g_vehicleAvoid[3]>0){float p[3];node_pos(g,nb,p);if(vehicle_avoids_point(p[0],p[1],p[2]))continue;}
-            // no slicing through a solid corner: a diagonal needs at least one adjacent straight move (requiring both
-            // cut MP_Subway in two - its halves join only through diagonal steps)
-            if ((d & 1) && step_node(g, cur, (d + 7) & 7) < 0 && step_node(g, cur, (d + 1) & 7) < 0) continue;
+            int nb = route_step(g, cur, d);
+            if (nb < 0 || vehicle_edge_in_jam(g, cur, nb)) continue;
             float climb = g->height[nb] - g->height[cur];
             float step = ((d & 1) ? 1.4142f : 1.0f) * g->cell;
             static const float kDriveCost[8] = {1.0f, 0.5f, 1.0f, 1.6f, 2.5f, 12.0f, 0.2f, 1.0f};   // 5: within 2.5 m of a tree; 6: a driven / scanned road (drive.inc)
@@ -1612,7 +1657,7 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
             int nl = neighbour_layer(g, c, l, nc, 0);
             if (nl < 0) continue;
             int nb = nc * L + nl;
-            if (g_pathMask && !g_pathMask[nb]) continue;
+            if (g_pathMask && (!g_pathMask[nb] || vehicle_edge_in_jam(g,cur,nb))) continue;
             float cost = gs[cur] + g->cell + (g_pathMask ? 2.0f : FENCE_COST + foot_penalty(g,nb,footTime));
             if (CLOSED(nb)) continue;
             if (!SEEN(nb) || cost < gs[nb]) {
@@ -1690,10 +1735,7 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
             if (link < 0)
                 for (int j = limit; j > next; j--) {
                     if (j - anchor > (g_pathMask && !g_longLegs ? 32 : g_longLegs ? 250 : 64)) continue;
-                    if (anchor >= 0 && !straight_walkable(g, nodes[anchor], nodes[j])) continue;
-                    float to[3];
-                    node_pos(g, nodes[j], to);
-                    if (ray && !nav_segment_clear(ray, from, to)) continue;
+                    if (!route_shortcut(g, ray, nodes, anchor, j, from, footTime)) continue;
                     next = j;
                     break;
                 }
@@ -1718,7 +1760,7 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
             }
             // A valid infantry grid edge is not proof that an armored hull
             // fits through it. Never output an unchecked adjacent fallback.
-            if(g_pathMask && ray){
+            if(g_pathMask && (ray || g_vehicleAvoid[3]>0)){
                 float to[3];node_pos(g,nodes[next],to);
                 if(!nav_segment_clear(ray,from,to)){
                     float progress=hypotf(from[0]-sx,from[2]-sz);

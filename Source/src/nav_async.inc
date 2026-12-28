@@ -324,14 +324,13 @@ static void request_advance(NavRequest *q,double deadline)
         for(int d=q->scanDirection;d<8;d++){
             if(now_ms()>=deadline){q->scanDirection=d;return;}
             q->scanDirection=d+1;
-            int nb=step_node(g,cur,d);
-            if(nb<0 || (q->mask && (!q->mask[nb] || request_edge_blocked(q,cur,nb))))continue;
-            if(q->mask && g_vehicleAvoid[3]>0){float p[3];node_pos(g,nb,p);if(vehicle_avoids_point(p[0],p[1],p[2]))continue;}
+            int nb = route_step(g, cur, d);
+            if (nb < 0 || (q->mask && request_edge_blocked(q,cur,nb)) ||
+                vehicle_edge_in_jam(g, cur, nb)) continue;
             if(q->scanPhysics){
                 float from[3],to[3];node_pos(g,cur,from);node_pos(g,nb,to);
                 if(!nav_segment_clear(q->ray,from,to)){request_block_edge(q,cur,nb);continue;}
             }
-            if((d&1) && step_node(g,cur,(d+7)&7)<0 && step_node(g,cur,(d+1)&7)<0)continue;
             float climb=g->height[nb]-g->height[cur],step=((d&1)?1.4142f:1.0f)*g->cell;
             static const float driveCost[8]={1.0f,0.5f,1.0f,1.6f,2.5f,12.0f,0.2f,1.0f};   /* 6: driven / scanned road */
             float mul=q->mask?driveCost[q->mask[nb]&7]:(g->flags[nb]&NAV_WATER)?WATER_COST_MUL:
@@ -389,21 +388,7 @@ static void request_advance(NavRequest *q,double deadline)
         while(link<0 && q->trial>q->next){
             if(now_ms()>=deadline)return;
             int j=q->trial--;
-            // A clear ray above a wall, drop or water does not prove a walkable first leg.
-            if((q->anchor>=0 || !q->mask) &&
-               !straight_walkable(g,q->anchor>=0?q->nodes[q->anchor]:q->start,q->nodes[j]))continue;
-            float to[3];node_pos(g,q->nodes[j],to);
-            // Keep the original grid turns on flights and landings. A ray
-            // across a stairwell can clear the rail and miss the steps.
-            if(!q->mask){
-                int grade=0;
-                for(int k=q->anchor+1;k<=j;k++){
-                    float mid[3];node_pos(g,q->nodes[k],mid);
-                    if(fabsf(mid[1]-q->fromPos[1])>1.25f){grade=1;break;}
-                }
-                if(grade)continue;
-            }
-            if(q->ray && !nav_segment_clear(q->ray,q->fromPos,to))continue;
+            if (!route_shortcut(g, q->ray, q->nodes, q->anchor, j, q->fromPos, 0)) continue;
             q->next=j;break;
         }
         if(link<0 && q->next==q->anchor+1 && q->anchor>=0 && q->n<q->maxPts-1){
@@ -418,7 +403,7 @@ static void request_advance(NavRequest *q,double deadline)
                 q->links[q->n]=-1;memcpy(q->fromPos,o,12);q->n++;
             }
         }
-        if(q->mask && q->ray){
+        if(q->mask && (q->ray || g_vehicleAvoid[3]>0)){
             float to[3];node_pos(g,q->nodes[q->next],to);
             if(!nav_segment_clear(q->ray,q->fromPos,to)){
                 int from=q->anchor>=0?q->nodes[q->anchor]:q->start;

@@ -1329,13 +1329,7 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
 static unsigned g_stopgaps;
 static ULONGLONG g_planDeferAt[MAX_BOTS];   // last time this bot's plan was left waiting in the planner queue
 static char g_stopgapRoute[MAX_BOTS];   // walking a stand-in route: the planner's answer may still replace it
-static int share_foot_route(const Bot *b,const Bot *other,int slot)
-{
-    return other!=b && other->alive && !other->inVehicle && other->wp<other->npts &&
-        other->player && other->player==H->bots[slot] && b->player &&
-        FIELD(other->player,OFF_PLAYER_TEAM,int)==FIELD(b->player,OFF_PLAYER_TEAM,int) &&
-        fabsf(other->target[1]-b->target[1])<=1.5f;
-}
+#include "team_route.inc"
 static int plan_stopgap(int i, Bot *b, const float *pos, ULONGLONG t)
 {
     g_planDeferAt[i] = t;
@@ -1343,25 +1337,12 @@ static int plan_stopgap(int i, Bot *b, const float *pos, ULONGLONG t)
     int n = 0, k = -1;
     g_lrSeed = b->seed; g_lrPick = -1;
     if (b->targetFlag >= 0 || b->objRoute) n = human_route_to_flag(pos, b->target, b->path, BRAIN_PATH_MAX);
-    if (n) b->lroute = g_lrPick;
     if (!n && (b->targetFlag >= 0 || b->objRoute)) { g_routePickSeed = route_seed(i, b); n = routes_pick(pos, b->target, b->path, BRAIN_PATH_MAX, &k); }
     if (!n) n = human_route_pick(pos, b->target, b->path, BRAIN_PATH_MAX);
-    if (!n) {   // a teammate going to the same place with a route that passes within 25 m, reachable in a straight line
-        int best = -1, bestK = 0; float bd = 25;
-        for (int o = 0; o < H->botCount; o++) {
-            Bot *ob = &g_bot[o];
-            if (!share_foot_route(b,ob,o) || ob->npts < 2 || dist2d(ob->target, b->target) > 8) continue;
-            if (ob->route < 0 && ob->lroute < 0) continue;   // (only a teammate on a real route, 2026-11-15)
-            for (int q = ob->wp > 0 ? ob->wp - 1 : 0; q < ob->npts; q++) {
-                float d = dist2d(pos, &ob->path[q * 3]);
-                if (d < bd && fabsf(ob->path[q * 3 + 1] - pos[1]) < 2.5f) { bd = d; best = o; bestK = q; }
-            }
-        }
-        if (best >= 0 && foot_connector(pos, &g_bot[best].path[bestK * 3])) {
-            n = g_bot[best].npts - bestK;
-            memcpy(b->path, &g_bot[best].path[bestK * 3], (size_t)n * 12);
-            k = g_bot[best].route; b->lroute = g_bot[best].lroute;
-        }
+    if (n) b->lroute = g_lrPick;  // only a full learned route sets this ID
+    if (!n) {
+        n = copy_teammate_route(b, pos, 1);
+        if (n) k = b->route;
     }
     if (!n && (b->targetFlag >= 0 || b->objRoute)) {
         // (earlier development code) any learned route towards the target, however far off: joined in a straight line when that line is
@@ -1638,21 +1619,10 @@ static void plan(int i, Bot *b, const float *pos)
     // to it): share it from that point. With 63 bots a third of them were standing waiting for the planner, mostly
     // right next to someone who already had the route (spawn waves going to the same flag).
     if (!runner && (b->targetFlag >= 0 || b->objRoute)) {
-        int best = -1, bestK = 0; float bd = 6;
-        for (int o = 0; o < H->botCount; o++) {
-            Bot *ob = &g_bot[o];
-            if (!share_foot_route(b,ob,o) || ob->npts < 3 || ob->targetFlag != b->targetFlag || dist2d(ob->target, b->target) > 4) continue;
-            if (ob->route < 0 && ob->lroute < 0) continue;   // (the tester 2026-11-15: "always stick to routes") only a teammate on a real route - not its grid walk
-            for (int k = ob->wp > 0 ? ob->wp - 1 : 0; k < ob->npts && k < ob->wp + 8; k++) {
-                float d = dist2d(pos, &ob->path[k * 3]);
-                if (d < bd && fabsf(ob->path[k * 3 + 1] - pos[1]) < 2) { bd = d; best = o; bestK = k; }
-            }
-        }
-        if (best >= 0 && foot_connector(pos, &g_bot[best].path[bestK * 3])) {
-            Bot *ob = &g_bot[best];
-            int n = ob->npts - bestK;
-            memcpy(b->path, &ob->path[bestK * 3], (size_t)n * 12);
-            b->npts = n; b->wp = 0; b->planAt = t; b->noRouteSince = 0; b->route = ob->route; b->lroute = ob->lroute;   // (its route ids too: kept like any route)
+        int shared = copy_teammate_route(b, pos, 0);
+        if (shared) {
+            nav_cancel_path(i);
+            b->npts = shared; b->wp = 0; b->planAt = t; b->noRouteSince = 0;
             g_routesShared++;
             return;
         }
