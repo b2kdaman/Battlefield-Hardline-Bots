@@ -41,3 +41,14 @@ Reduce redundant per-frame work while preserving safety checks, response to dama
 ## Integration checks
 
 Compile the x64 core and run existing decision, motion, floor, driving, infantry and saved-road tests alongside the new scenarios. Verify the live viewer with and without the new fields. Check loader exports, package the tested core and viewer on the branch and confirm that the installed server copy has not changed. In-game observations are a separate validation step.
+
+## Implementation and offline verification
+
+The repository package uses `out/ThugbotCore.dll` and `tools/Map3D/index.html`. All four loader exports matched the installed core. The viewer passed a scripted check with old and new snapshots. The live installation was left unchanged.
+
+- **7** — The pilot scores 25 candidates over five scans. Release requires at least 450 ms of steady hover. The rider checks drift again before jumping. Tests covered simultaneous transports, changing drift between scans, unsafe terrain and two retries.
+- **8** — Teams normally reconsider priorities every two seconds. Two matching pressure samples trigger reinforcements. Ownership changes prompt immediate reconsideration. Tests covered 1–63 bots, relief, blocked objectives and recovery.
+- **9** — `BotPersonalities=1` is the default. Set `BotPersonalities=0` in the bot INI to use uniform profiles. Tests covered all five difficulties and roster changes.
+- **10** — At 63 simulated players and eight flags, soldier lookups fell from 504 to 63 with identical counts. Each bot got 100 routine search slots over 600 overload ticks. All 63 simultaneous detours completed. These measurements describe simulated work and scheduling, not live frame time.
+
+All ten x64 regression suites passed. Across 24 saved navigation grids, all 3,072 sampled road routes reached their destinations with zero invalid segments out of 6,523. The remaining grid, `xp1_nights_Hit0.v8.nav`, contained no drivable nodes. Live helicopter approaches, objective play and server timing still need match testing.

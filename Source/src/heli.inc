@@ -175,7 +175,7 @@ static AirDrop *drop_order(void *v, int team, int seat, ULONGLONG t)
             int pilotSeat = -1;
             const float *p=veh_pos(v);
             if (p && player_vehicle(H->bots[j], &pilotSeat)==v && pilotSeat==0 &&
-                drop_release_safe(d,p,0,0,0)) return d;
+                drop_exit_safe(d,p)) return d;
         }
     }
     return NULL;

@@ -8,6 +8,7 @@ static int transport_approach(int i, void *v, int team, int flag, const float *p
     if (flag < 0 || flag >= g_cpCount || !g_fi[flag].ok || g_fi[flag].owner == team) {
         memset(d,0,sizeof *d); return 0;
     }
+    d->velocity[0]=vx; d->velocity[1]=vy; d->velocity[2]=vz;
     if (d->active && !drop_motion_ok(d,p,vx,vy,vz)) d->releaseAt=d->stableAt=d->unsafeAt=0;
     if (t < d->scanAt) return d->active;
     d->scanAt = t + 220; d->releaseAt = 0;

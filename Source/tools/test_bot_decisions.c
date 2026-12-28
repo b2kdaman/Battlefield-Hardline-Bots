@@ -66,6 +66,15 @@ static void strategy(void)
         assert(count==p->guards && count<n);
     }
     memset(plans,0,sizeof plans);
+    g_fi[0].ok=g_fi[1].ok=1;
+    g_fi[0].owner=g_fi[1].owner=2;
+    dead[0]=1;
+    team_plan(1,31,.3f,g_fi,2,300000); assert(p->attack==2);
+    dead[1]=1;
+    team_plan(1,31,.3f,g_fi,2,302000); assert(!p->attack);
+    dead[0]=dead[1]=0;
+    team_plan(1,31,.3f,g_fi,2,304000); assert(p->attack==1);
+    memset(plans,0,sizeof plans);
 }
 
 static void reset_flags(void)

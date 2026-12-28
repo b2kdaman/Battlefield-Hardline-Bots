@@ -67,6 +67,11 @@ int main(void)
         if (t<2500) assert(!d->releaseAt);
     }
     assert(d->releaseAt && d->issued);
+    terrain=2;
+    assert(drop_exit_safe(d,pos));
+    transport_approach(0,pos,1,0,pos,4,0,0,2755);
+    assert(d->releaseAt && !drop_exit_safe(d,pos));
+    terrain=0;
     transport_approach(0,pos,1,0,pos,8,0,0,2760);
     assert(!d->releaseAt && !d->stableAt);
     transport_approach(0,pos,2,0,pos,0,0,0,3000);

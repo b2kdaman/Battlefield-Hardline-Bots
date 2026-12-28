@@ -33,6 +33,7 @@ static void team_plan(int team,int count,float share,const FlagInfo *flags,int n
                 need=deficit; reinforce=j+1;
             }
         } else {
+            if (target_dead(f->pos)) continue;
             // Finish a viable push, but don't keep sending reinforcements
             // into a flag that is already over-subscribed.
             int score=(!f->owner?12:0)+3*(allies>4?4:allies)-4*enemies-

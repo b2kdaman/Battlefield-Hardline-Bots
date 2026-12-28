@@ -312,9 +312,11 @@ static int radio_line(Bot *b,const char *message)
     return 1;
 }
 static void team_reset(void);
+static void targets_reset(void);
 static void brain_level_reset(void)
 {
     team_reset();
+    targets_reset();
     memset(radioSpeakerAfter,0,sizeof radioSpeakerAfter);memset(radioTacticalAfter,0,sizeof radioTacticalAfter);
     memset((void *)botOutcome,0,sizeof botOutcome);memset(botOutcomeAt,0,sizeof botOutcomeAt);
     service_reset();roundStarted=now_ms();memset(teamRadio,0,sizeof teamRadio);
@@ -1288,6 +1290,11 @@ static void center_path(float *pts, int n, int from)
 #define MAX_DEAD_TARGETS 32
 static struct { float p[3]; ULONGLONG until; } g_deadTargets[MAX_DEAD_TARGETS];
 static int g_deadNext;
+static void targets_reset(void)
+{
+    memset(g_deadTargets,0,sizeof g_deadTargets);
+    g_deadNext=0;
+}
 static unsigned g_deadSkips;
 static int target_dead(const float *p)
 {

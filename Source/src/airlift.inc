@@ -2,6 +2,7 @@ typedef struct AirDrop {
     void *vehicle;
     int team, flag, seat, active, issued;
     float aim[3], candidate[3], failed[3], best;
+    float velocity[3];
     int cursor, retries, reserved;
     ULONGLONG unsafeAt, issuedAt;
     ULONGLONG scanAt, started, retryAt, stableAt, releaseAt;
@@ -83,6 +84,12 @@ static int drop_release_safe(const AirDrop *d,const float *p,float vx,float vy,f
         if (hypotf(vx,vz)<.1f) break;
     }
     return 1;
+}
+
+// The aircraft can start drifting between terrain scans and a rider's exit tick.
+static int drop_exit_safe(const AirDrop *d,const float *p)
+{
+    return drop_release_safe(d,p,d->velocity[0],d->velocity[1],d->velocity[2]);
 }
 
 static void drop_obstructed(AirDrop *d,ULONGLONG t)
