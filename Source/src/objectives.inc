@@ -182,12 +182,7 @@ static unsigned route_seed(int i, Bot *b)
     return 0x9e3779b9u * (unsigned)(FIELD(H->bots[i], OFF_PLAYER_TEAM, int) * 64 + sq);
 }
 
-static int team_size(int team)
-{
-    int n = 0;
-    for (int i = 0; i < H->botCount; i++) n += FIELD(H->bots[i], OFF_PLAYER_TEAM, int) == team;
-    return n ? n : 1;
-}
+#include "squad_attack.inc"
 
 static int is_defender(Bot *b) { return g_flagRole[b-g_bot]; }
 
@@ -356,52 +351,8 @@ static int objective_flags(int i, Bot *b, int team, const float *pos)
 
     // Attack.
     if (owned < total) {
-        // (a third of the team per flag at most before it costs: with 30 bots and two flags to take, half the team used
-        // to pile onto each - the tester's playground crowd)
-        int share = team_size(team) / (total - owned) + 1, cap = team_size(team) / 3 + 1;
-        if (share > cap) share = cap;
-        int best = -1, cur = -1; float bestScore = 1e9f, curScore = 1e9f;
-        for (int f = 0; f < g_cpCount; f++) {
-            FlagInfo *fi = &g_fi[f];
-            if (!fi->ok || fi->owner == team) continue;
-            if (f == b->avoidFlag && now_ms() < b->avoidUntil && total - owned > 1) continue;   // the watchdog gave up on it
-            // "mine": the flag it chose last time it attacked (attackFlag, which nothing else resets). targetFlag is reset
-            // in several places (spawn, the watchdog, hunting, cover); with it the bot's own vote on its old flag counted
-            // against that flag, so it flipped between two flags every frame (Downtown, 63 bots: 8 flips a second).
-            int mine = b->attackFlag == f + 1;
-            int others = fi->attackers[team] - (g_flagVoted[i] == f);
-            float score = dist2d(pos, fi->pos) + (float)((b->seed * 2654435761u + f * 40503u) % 40)
-                        + others * 11.0f + (others >= share ? 60.0f * (others - share + 1) : 0)
-                        - (others == 0 ? 70.0f : 0)
-                        + (fi->owner == 0 ? -25.0f : 0)
-                        + fi->enemies[team] * 6.0f
-                        + (target_dead(fi->pos) ? 400.0f : 0);   // no route there right now (a rooftop flag only an elevator reaches): the others first
-            if (mine) { cur = f; curScore = score; }
-            if (score < bestScore) { bestScore = score; best = f; }
-        }
-        if (cur >= 0 && curScore < bestScore + 40) best = cur;   // keep the flag we're going for
-        // Decide at most every 4 - 6 s per bot (staggered): deciding every frame on the previous frame's head-count, a
-        // whole team of 28 swung from one flag to another and back 30 times a second (each saw the other flag empty).
-        // Committed: the flag it chose stays for 45 - 60 s, until it is ours (then it isn't "cur" any more), the watchdog gives up on
-        // it or no route there exists. It used to re-vote every 4 - 6 s on head-counts that changed as teammates re-voted.
-        { ULONGLONG sp = b->spawnAt; if (sp && t - sp < 1500) b->attackChooseAt = 0; }   // (respawned: chooses from where it is now)
-        if (cur >= 0 && t < b->attackChooseAt && !target_dead(g_fi[cur].pos) &&
-            (best < 0 || best == cur || g_fi[cur].attackers[team] <= g_fi[best].attackers[team] + 3)) best = cur;
-        else if (best >= 0) b->attackChooseAt = t + 45000 + (b->seed % 15000);
-        // (earlier development code) in its capture area and not ours yet: it stays, whatever another flag scores
-        if (cur >= 0 && in_area(pos, &g_fi[cur], 1.0f) && g_fi[cur].owner != team) best = cur;
-        {   // (2026-11-16) squad play: the squad goes for its leader's flag (unless this bot is in another flag's area, taking it)
-            int ld = squad_leader(i);
-            if (ld >= 0 && ld != i && g_bot[ld].attackFlag > 0) {
-                int lf = g_bot[ld].attackFlag - 1;
-                int taking = cur >= 0 && in_area(pos, &g_fi[cur], 1.0f) && g_fi[cur].owner != team;
-                if (lf < g_cpCount && g_fi[lf].ok && g_fi[lf].owner != team && !taking && lf != best &&
-                    g_fi[lf].attackers[team] < share && (best < 0 || g_fi[lf].attackers[team] <= g_fi[best].attackers[team]+2)) {
-                    static unsigned sl; if (sl++ < 40) H->log("squad: %s follows its squad leader %s to flag %d (had flag %d)", (char *)b->player + OFF_PLAYER_NAME, (char *)H->bots[ld] + OFF_PLAYER_NAME, lf, best);
-                    best = lf; b->attackChooseAt = g_bot[ld].attackChooseAt;
-                }
-            }
-        }
+        int cur;
+        int best = choose_attack_flag(i, b, team, pos, total - owned, t, &cur);
         {   // how often bots really change flag, for the log
             static unsigned sw, swMade; static ULONGLONG swAt;
             if (cur >= 0 && best >= 0 && best != cur) sw++, swMade++;

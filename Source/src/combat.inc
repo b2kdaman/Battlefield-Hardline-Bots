@@ -398,7 +398,7 @@ typedef struct Fight {
     ULONGLONG seenAt, firstSeenAt, lookAt, burstEnd, pauseEnd, stateAt, dodgeEnd, peekEnd, peekNext, coverNext;
     float threat[3], goal[3];
     float hp, hpPrev;
-    ULONGLONG hurtAt, alertUntil;
+    ULONGLONG hurtAt, alertUntil, hitGroupAt, damageAt;
     void *hitBy;                 // who shot us last (from the server's damage handler, core.c)
     int hitsTaken, coverTries, dodgeDir, visible;
     float tgtHpAtHit;
@@ -426,6 +426,8 @@ static int player_alive_enemy(void *pl, int team)
     int t = FIELD(pl, OFF_PLAYER_TEAM, int);
     return t && t != team && bot_soldier(pl) != NULL;
 }
+
+#include "combat_response.inc"
 
 // Eye-to-body line of sight (the ray ignores characters: any hit short of the target is in the way).
 static int clear_line(const float *a, const float *b)
@@ -505,9 +507,8 @@ static void combat_note_hit(void *victim, void *giver)
         if (!victim || bot_soldier_raw(H->bots[i]) != victim) continue;
         Fight *f = &g_fight[i];
         ULONGLONG t = now_ms();
-        if (t - f->hurtAt > 300) f->hitsTaken++;   // (a shotgun's pellets are one hit)
-        f->hurtAt = t;
-        if (giver && giver != H->bots[i]) f->hitBy = giver;
+        f->damageAt = t;
+        record_hit(f, t, giver == H->bots[i] ? NULL : giver);
         break;
     }
     if (giver && is_bot_player(giver)) g_botHits++;
@@ -614,11 +615,11 @@ static int find_fallback(void *soldier, const float *threat, float *out)
 static int go_cover(int i, Fight *f, void *soldier, const char *why)
 {
     ULONGLONG t = now_ms();
-    if (t < f->coverNext) return 0;
-    f->coverNext = t + 1500;
-    static unsigned searchedAt;   // one cover search per frame across all bots (up to ~140 rays)
-    if (searchedAt == H->frame) return 0;
-    searchedAt = H->frame;
+    // One search (~140 rays) per frame. Return -1 for a transient denial
+    // so a bot seeking replacement cover can stay down and retry.
+    enum CoverSlot slot = reserve_cover_search(f, H->frame, t);
+    if (slot == COVER_COOLDOWN) return 0;
+    if (slot == COVER_BUSY) return -1;
     float eye[3] = { f->threat[0], f->threat[1] + 1.6f, f->threat[2] }, spot[3];
     int fallback = 0;
     if (!find_cover(i, soldier, eye, spot)) {
@@ -1093,9 +1094,7 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
 
     // Health and hits.
     float hp = soldier_health(soldier);
-    f->hp = hp;
-    if (hp >= 0 && f->hpPrev >= 0 && hp < f->hpPrev - 0.5f) { f->hurtAt = t; f->hitsTaken++; }
-    f->hpPrev = hp;
+    sample_combat_health(f, hp, t);
     int hurt = hp >= 0 && hp < cover_below();
     int justHit = t - f->hurtAt < 1500;
 
@@ -1117,7 +1116,11 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
         b->fwd = b->strafe = 0;
         if (es && d < 9) { fight_set(i, f, CS_FIGHT); f->coverTries = 0; break; }
         if (justHit && f->hitsTaken >= 2) {   // the cover is not working
-            if (g_set.aggression == 0 && f->coverTries < 3 && go_cover(i, f, soldier, "cover not working")) return;
+            if (g_set.aggression == 0 && f->coverTries < 3) {
+                int result = go_cover(i, f, soldier, "cover not working");
+                if (result < 0) b->buttons |= BTN_CROUCH;
+                if (result) return;
+            }
             fight_set(i, f, CS_FIGHT); break;
         }
         int healed = hp < 0 || hp >= 85;
@@ -1174,19 +1177,12 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
         // Shot by someone we cannot see: turn to face whoever shot us (the damage handler tells who; else the nearest
         // enemy), look round for 3 s with the whole field of view, and get into cover when hurt or hit again.
         if (justHit) {
-            void *who = f->hitBy && player_alive_enemy(f->hitBy, team) ? f->hitBy : NULL;
-            float bd = 80;
-            for (int j = 0; !who && j < g_playerCount; j++) {
-                if (!player_alive_enemy(g_players[j], team)) continue;
-                float dd = dist2d(p, soldier_pos(bot_soldier(g_players[j])));
-                if (dd < bd) { bd = dd; who = g_players[j]; }
-            }
+            void *who = unseen_attacker(f, p, team);
             if (who) {
                 const float *q = soldier_pos(bot_soldier(who));
                 memcpy(f->threat, q, 12);
                 b->turn = turn_input(soldier_yaw(soldier), atan2f(q[0] - p[0], q[2] - p[2]), 3.0f);
                 f->alertUntil = t + 3000;
-                f->lookAt = 0;   // look again now (pick_enemy) rather than at the next turn of the 120 ms cycle
                 if (hurt || f->hitsTaken >= 2) go_cover(i, f, soldier, "shot from out of sight");
             }
         }
