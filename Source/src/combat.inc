@@ -447,7 +447,8 @@ static void *pick_enemy(int i, Fight *f, void *soldier, int team, float *distOut
         f->target=NULL; f->visible=0; f->lookAt=0;
         f->supportUntil=f->flankUntil=0;
     }
-    if (t < f->lookAt) {
+    int urgent=f->hurtAt && t-f->hurtAt<300 && !f->lookAt;
+    if (t<f->lookAt || !frame_search(i,urgent)) {
         // Never aim at the live transform of a target behind a new obstruction.
         if (!f->visible || !f->target) return NULL;
         const float *pos=soldier_pos(bot_soldier(f->target));
@@ -463,10 +464,11 @@ static void *pick_enemy(int i, Fight *f, void *soldier, int team, float *distOut
     // so the same blocked sightlines cannot consume every look.
     struct { void *pl; float score, d; } c[64];
     int nc = 0;
-    for (int j = 0; j < g_playerCount && nc < 64; j++) {
-        void *pl = g_players[j];
-        if (!player_alive_enemy(pl, team)) continue;
-        const float *q = soldier_pos(bot_soldier(pl));
+    for (int j=0;j<work.n && nc<64;j++) {
+        const FramePlayer *a=work.players+j;
+        if (a->team==team) continue;
+        void *pl=a->pl;
+        const float *q=a->pos;
         float d = dist2d(p, q);
         if (d > bot_skill(i)->detectRange * (alert ? 1.2f : 1.0f) || fabsf(q[1] - p[1]) > 40) continue;
         float ang = fabsf(wrap_pi(atan2f(q[0] - p[0], q[2] - p[2]) - yaw)) * 57.29578f;
@@ -483,7 +485,9 @@ static void *pick_enemy(int i, Fight *f, void *soldier, int team, float *distOut
         if (m != rays && (nc <= 8 || rays < 6)) { void *tp = c[m].pl; float ts = c[m].score, td = c[m].d; c[m] = c[rays]; c[rays].pl = tp; c[rays].score = ts; c[rays].d = td; }
         int chosen=nc>8 && rays>=6?m:rays;
         g_seenInRange++;
-        int part = sees(eye, soldier_pos(bot_soldier(c[chosen].pl)));
+        void *current=bot_soldier(c[chosen].pl);
+        if (!current || FIELD(c[chosen].pl,OFF_PLAYER_TEAM,int)==team) continue;
+        int part=sees(eye,soldier_pos(current));
         if (!part) { g_seenBlocked++; continue; }
         best = c[chosen].pl; bestD = c[chosen].d; bestPart=part;
         break;

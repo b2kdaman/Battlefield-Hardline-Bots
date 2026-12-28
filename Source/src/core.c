@@ -759,7 +759,7 @@ static void h_ppmUpdate(void *mgr, int a2, float dt)
             int was = g_shed;
             static void *emaWorld; static ULONGLONG emaFrom; if (world != emaWorld) { emaWorld = world; emaFrom = GetTickCount64() + 60000; ema = 0; }   // (a level load's own work isn't overload)
             if (!g_shedOn || GetTickCount64() < emaFrom) g_shed = 0; else if (ema > 12) g_shed = 1; else if (ema < 7) g_shed = 0;
-            if (g_shed != was) { static unsigned sl; if (sl++ < 40) H->log("perfmin: bot code %.1f ms a frame - %s", ema, g_shed ? "overloaded, bots think every other frame" : "back to every frame"); }
+            if (g_shed != was) { static unsigned sl; if (sl++ < 40) H->log("perfmin: bot code %.1f ms a frame - %s", ema, g_shed ? "overloaded, staggering infantry and limiting broad searches" : "back to every frame"); }
             minSum += ms; if (ms > minMax) minMax = ms; if (gap > gapMax) gapMax = gap; minFrames++; minRays += g_raysTotal - rays0; minShed += g_shed != 0;
             ULONGLONG nowT = GetTickCount64();
             if (!minAt) minAt = nowT;

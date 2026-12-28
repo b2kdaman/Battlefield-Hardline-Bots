@@ -73,7 +73,9 @@ static void live_snapshot(void)
             live_string(f,(char*)pl+OFF_PLAYER_NAME);fputc(']',f);
         }
     }
-    fputs("],\"strategy\":[",f);
+    fprintf(f,"],\"work\":{\"sampled\":%d,\"scans\":%d,\"thought\":%d,\"skipped\":%d,\"queued\":%d,\"budgetMs\":%.1f,\"pressure\":%d}",
+        work.n,work.scans,work.thought,work.skipped,nav_pending_paths(),work.budget,work.pressure);
+    fputs(",\"strategy\":[",f);
     for (int team=1;team<=2;team++) {
         const TeamPlan *p=plans+team;
         fprintf(f,"%s{\"team\":%d,\"attack\":%d,\"defend\":%d,\"guards\":%d,\"pressure\":%d}",

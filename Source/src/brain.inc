@@ -461,6 +461,9 @@ static int save_mode_grid(const NavGrid *grid, const char *path)
     DeleteFileA(temp);
     return 0;
 }
+static int g_shed, g_shedOn=1;
+#include "frame_work.inc"
+
 static void nav_tick(void)
 {
     if (!g_nav) { nav_start(); return; }
@@ -516,10 +519,9 @@ static void nav_tick(void)
     }
     learn_block_bad();
     nav_unblock_expired(g_nav, InterlockedExchange(&g_unblockAll, 0) ? 1 : 0);
-    // The planner runs in slices each frame. With 60 bots it took 4 ms of every 16.7 ms frame (perf, 2026-10-23) and the
-    // server had no time left: 1.5 ms (2.5 when the queue is long) above 40 bots.
-    // (2026-10-26: 63 bots kept 14 requests queued and bots stood "waiting for a route" - more time when the queue is long)
-    nav_process_paths(H->botCount > 40 ? (nav_pending_paths() > 12 ? 6.0 : nav_pending_paths() > 4 ? 4.0 : 2.5) : (nav_pending_paths() > 4 ? 6.0 : 4.0));
+    work.backlog=nav_pending_paths();
+    work.budget=path_slice(H->botCount,work.backlog);
+    nav_process_paths(work.budget);
 }
 
 
@@ -2736,7 +2738,7 @@ static void route_test_tick(void)
            nav_node_clearance(g_nav, p[0], p[1], p[2]));
 }
 static void perf_part(int k, LARGE_INTEGER *since);   // core.c
-static int g_shed, g_shedOn = 1;   // overloaded (core.c): each bot thinks every other frame ("shed 0": never)
+
 #include "field_service.inc"
 #include "foot_recovery.inc"
 #include "live_view.inc"
@@ -2784,6 +2786,7 @@ static void brain_tick(void)
 {
     LARGE_INTEGER pt; QueryPerformanceCounter(&pt);
     players_refresh();
+    frame_start(H->frame,g_shedOn && g_shed);
     mode_population();
     rescue_round(now_ms());
     perf_part(0, &pt);
@@ -2814,13 +2817,19 @@ static void brain_tick(void)
     heli_watch_humans();
     chute_watch_humans();
     perf_part(2, &pt);
-    sample_casualties(now_ms());
+    ULONGLONG thinkingAt=now_ms();
+    sample_casualties(thinkingAt);
     for (int i = 0; i < H->botCount; i++) {
-        // (Every bot thinks every frame: thinking every other frame with 40+ bots made turning overshoot - the turn input
-        // is a rate, held for two frames it turned twice as far - and movement jittered. the tester 2026-10-23.)
-        // (0.3.1) Overloaded: every other frame per bot. Turn input is a rate, so a walking bot's turn and pitch stop on the frame it skips (it would
-        // overshoot otherwise); a bot in a vehicle holds its inputs.
-        if (g_shed && ((i + H->frame) & 1)) { Bot *sb = &g_bot[i]; if (!sb->inVehicle) { sb->turn = 0; sb->pitch = 0; } continue; }
+        Bot *current=&g_bot[i];
+        Fight *fight=&g_fight[i];
+        int urgent=(fight->damageAt && !fight->lookAt && thinkingAt-fight->damageAt<300) ||
+            g_descent[i].until>thinkingAt || g_nadeUntil[i]>thinkingAt || g_gear[i].kind!=GS_NONE;
+        if (!frame_think(i,current->inVehicle || current->seatedSince || current->player!=H->bots[i],urgent)) {
+            // Held rate inputs overshoot. Do not repeat a shot without a fresh sight check.
+            current->turn=current->pitch=0;
+            current->buttons&=~BTN_FIRE;
+            continue;
+        }
         bot_think(i);
         if (revives[i].at || g_descent[i].followUntil) {
             ULONGLONG now=now_ms();

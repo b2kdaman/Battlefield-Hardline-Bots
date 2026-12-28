@@ -77,12 +77,7 @@ static void flags_survey(void)
         fi->pos[1] = g_flagGroundY[f];
         fi->radius = FIELD(g_cps[f], OFF_CP_RADIUS, float);
         if (!(fi->radius > 2 && fi->radius < 80)) fi->radius = 15;
-        for (int j = 0; j < g_playerCount; j++) {
-            int t = FIELD(g_players[j], OFF_PLAYER_TEAM, int);
-            void *s = bot_soldier(g_players[j]);
-            if (!s || t < 1 || t > 2 || dist2d(soldier_pos(s), fi->pos) > 45 || fabsf(soldier_pos(s)[1]-fi->pos[1]) > 9) continue;
-            fi->friends[t]++;                 // per team: players of team t within 45 m
-        }
+        flag_population(fi->pos,fi->friends);
         fi->enemies[1] = fi->friends[2];
         fi->enemies[2] = fi->friends[1];
         if (fi->owner != g_flagOwnerSeen[f]) {
