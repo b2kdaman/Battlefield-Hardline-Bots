@@ -28,18 +28,24 @@
 static const int kDir[8][2] = {{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}};
 static const unsigned char *g_pathMask;   // vehicles: only these nodes (NULL = soldiers)
 static float g_vehicleWidth = 1.5f;
-static float g_vehicleAvoid[4];
+static float g_vehicleAvoid[NAV_VEHICLE_AVOIDS][4];
+void nav_add_vehicle_avoid(const float *position,float radius)
+{
+    if (!position || !isfinite(radius) || radius<=0 || !isfinite(position[0]) ||
+        !isfinite(position[1]) || !isfinite(position[2])) return;
+    for (int k=0; k<NAV_VEHICLE_AVOIDS; ++k) {
+        float *block = g_vehicleAvoid[k];
+        if (block[3]>0) continue;
+        memcpy(block,position,3*sizeof(float));
+        block[3]=fminf(radius,6);
+        return;
+    }
+}
+
 void nav_set_vehicle_avoid(const float *position,float radius)
 {
     memset(g_vehicleAvoid,0,sizeof g_vehicleAvoid);
-    if(position && isfinite(radius) && radius>0 && isfinite(position[0]) && isfinite(position[1]) && isfinite(position[2])){
-        memcpy(g_vehicleAvoid,position,12);g_vehicleAvoid[3]=fminf(radius,6);
-    }
-}
-static int vehicle_avoids_point(float x,float y,float z)
-{
-    float dx=x-g_vehicleAvoid[0],dz=z-g_vehicleAvoid[2];
-    return g_pathMask && g_vehicleAvoid[3]>0 && fabsf(y-g_vehicleAvoid[1])<4 && dx*dx+dz*dz<g_vehicleAvoid[3]*g_vehicleAvoid[3];
+    nav_add_vehicle_avoid(position,radius);
 }
 void nav_set_vehicle_width(float width) { g_vehicleWidth = isfinite(width) ? fmaxf(0.8f,fminf(2.5f,width)) : 1.5f; }
 static int g_longLegs;                    // boats: straight lines across open water
@@ -667,12 +673,15 @@ int nav_segment_clear(NavRayFn ray, const float *a, const float *b)
     if (!g_pathMask && nav_fixed_wall_blocks(a,b)) return 0;
     float dx = b[0] - a[0], dz = b[2] - a[2], len = sqrtf(dx * dx + dz * dz);
     if (len < 0.01f) return 1;
-    if(g_pathMask && g_vehicleAvoid[3]>0){
-        float t=((g_vehicleAvoid[0]-a[0])*dx+(g_vehicleAvoid[2]-a[2])*dz)/(len*len);
-        // A driver already inside the radius may move away, even if the
-        // first grid step does not take it all the way out.
+    if (g_pathMask) for (int k=0; k<NAV_VEHICLE_AVOIDS && g_vehicleAvoid[k][3]>0; ++k) {
+        const float *block = g_vehicleAvoid[k];
+        float t=((block[0]-a[0])*dx+(block[2]-a[2])*dz)/(len*len);
+        // Already inside one exclusion? Permit escape away from its centre,
+        // but still check the other exclusions on this segment.
+        if (t<=0) continue;
         t=fminf(1,t);
-        if(t>0 && vehicle_avoids_point(a[0]+t*dx,a[1]+t*(b[1]-a[1]),a[2]+t*dz))return 0;
+        float x=a[0]+t*dx-block[0], z=a[2]+t*dz-block[2];
+        if (fabsf(a[1]+t*(b[1]-a[1])-block[1])<4 && x*x+z*z<block[3]*block[3]) return 0;
     }
     if (!ray) return 1;  // Grid-only plans still respect the temporary vehicle exclusion.
     float half = g_pathMask ? g_vehicleWidth : BODY_HALF_WIDTH;
@@ -698,7 +707,7 @@ static void node_pos(const NavGrid *g, int node, float *out)
 // are outside the exclusion. Test the same segment during A* and smoothing.
 static int vehicle_edge_in_jam(const NavGrid *g, int from, int to)
 {
-    if (!g_pathMask || g_vehicleAvoid[3] <= 0) return 0;
+    if (!g_pathMask || g_vehicleAvoid[0][3] <= 0) return 0;
     float a[3], b[3];
     node_pos(g, from, a);
     node_pos(g, to, b);
@@ -1760,7 +1769,7 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
             }
             // A valid infantry grid edge is not proof that an armored hull
             // fits through it. Never output an unchecked adjacent fallback.
-            if(g_pathMask && (ray || g_vehicleAvoid[3]>0)){
+            if(g_pathMask && (ray || g_vehicleAvoid[0][3]>0)){
                 float to[3];node_pos(g,nodes[next],to);
                 if(!nav_segment_clear(ray,from,to)){
                     float progress=hypotf(from[0]-sx,from[2]-sz);

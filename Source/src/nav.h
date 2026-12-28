@@ -108,7 +108,11 @@ void nav_node_pos(const NavGrid *g, int node, float *out);   // world position o
 // a wall face does not - a few thousand rays per call. Returns 1 when the pass is complete (*removed = links dropped).
 int nav_fix_stairs_step(NavGrid *g, NavRayFn ray, int rayBudget, int *removed);
 void nav_set_path_mask(const unsigned char *mask);
+// Each queued request snapshots the active set. The setter clears old
+// entries, including when passed NULL. Add further detours before planning.
+#define NAV_VEHICLE_AVOIDS 3
 void nav_set_vehicle_avoid(const float *position,float radius);
+void nav_add_vehicle_avoid(const float *position,float radius);
 void nav_set_vehicle_width(float halfWidth);
 int nav_active_path_owner(void);
 int nav_drive_near(const NavGrid *g, const unsigned char *mask, float x, float y, float z, float maxDist, float *out);

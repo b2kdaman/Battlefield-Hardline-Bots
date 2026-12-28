@@ -21,6 +21,7 @@ static const NavGrid *g_driveMaskGrid;
 static unsigned g_driveMaskSerial;
 static int *g_roadComponent;
 static int vnet_join_clear(const float *a, const float *b);
+static int drive_join_clear(const float *a, const float *b, float width, int checkDeck);
 static unsigned g_drives, g_driveArrivals, g_driveGiveUps;
 
 // (the tester 2026-11-12: "some fences and other objects can be driven through but not walls / garages") A wall for the driving code: hit at 0.5 m and at 2 m along the same line,
@@ -45,13 +46,19 @@ static int solid_wall(const float *c0, float dx, float dz, float from, float to,
     if (dist) *dist = best;
     return n == 2;
 }
+#include "drive_control.inc"
+
 typedef struct Drive {
+    DriveBlock blocks[NAV_VEHICLE_AVOIDS];
+    ULONGLONG steerAt, previewAt;
+    float reverseStart[3], rearSteer, previewFrom[3], previewTo[3];
+    int previewOK, edgeSlow, laneBlocked;
     MotionMemory journey;
     ULONGLONG recoveryAt;
     float recoveryFrom[3], recoveryRoad[3];
     int followingRecovery;
     float watchWaypoint[3], watchPos[3], watchDistance, watchYaw, watchArc, watchTravel;
-    ULONGLONG watchAt, alternateRoadUntil, jamUntil; float jam[3];
+    ULONGLONG watchAt, alternateRoadUntil;
     float merge[3];ULONGLONG mergeUntil;
     float rideStart[3];
     float lastSteer; ULONGLONG cornerUntil; float corner[3], outgoing; ULONGLONG junctionLogAt; int trustLogged; int exitDone, exitOn, exitDir, reposition, repositionTries; ULONGLONG exitAt, exitProbeAt; float exitPos[3], exitTurn; int finalRun, approachRetries, approachFlag; float blockedApproach[3], failedStart[3]; ULONGLONG retryStartUntil; ULONGLONG rearAt; float rearRoom; ULONGLONG finalAt, finalChkAt; float finalPos[3]; ULONGLONG noMaskSince, navWaitAt; int checkedFront, yield; ULONGLONG cruiseAt; unsigned cruiseLeg; float lastLeg[3]; ULONGLONG startAt, lookAt, edgeAt; float freeC, freeL, freeR; void *veh; ULONGLONG progressAt, reverseUntil, stoppedSince, exitFrom, noRouteSince, traceAt; float progressPos[3], reverseTurn, roadGoal[3], planGoal[3]; int stuck; ULONGLONG turnAroundAt; float stuckYaw; int xfRejected;
@@ -553,7 +560,7 @@ static const unsigned char *drive_mask(void)
 }
 
 // Attach the car to a visible road on its deck. Select the flag approach on that road network.
-static int road_point(const float *point, float radius, int component, int departure, const float *avoid, float *out)
+static int road_point(const float *point, float radius, int component, int departure, const float *avoid, float *out, float width)
 {
     const unsigned char *m = drive_mask();
     if (!m) return -1;
@@ -576,9 +583,10 @@ static int road_point(const float *point, float radius, int component, int depar
                     (component >= 0 && component != g_roadComponent[node])))) continue;
                 float q[3] = {px, g->height[node], pz}, dy = fabsf(q[1] - y);
                 if (departure && dy > 2.2f) continue;
-                if (avoid && dist2d(q, avoid) < (departure ? 5.0f : 10.0f)) continue;
+                if (avoid && fabsf(q[1]-avoid[1])<3 && dist2d(q, avoid) < (departure ? 5.0f : 10.0f)) continue;
                 float score = d + dy * dy * (departure ? 6.0f : 0.12f) + (m[node] == 2 ? 6 : 0);
-                if (score >= best || (departure && !vnet_join_clear(point, q))) continue;
+                if (score >= best || (departure && (!nav_segment_clear(NULL,point,q) ||
+                    !drive_join_clear(point,q,width,1)))) continue;
                 best = score; memcpy(out, q, sizeof q); found = node;
             }
         }
@@ -679,7 +687,14 @@ static void vnet_load(void)
 static float (*g_vgP)[3]; static int g_vgN, g_vgBuiltFor = -1; static int *g_vgLinkStart, *g_vgLinks, g_vgLinkN;
 static int g_vgIncoming[VG_MAX], g_vgEdgeNext[VG_MAX * 8], g_vgEdgeFrom[VG_MAX * 8];
 // Confirm short joins across a junction on the same deck, including room beside the car.
-static int vnet_join_clear(const float *a, const float *b)
+static int road_surface(const float *a, const float *b, float *hit, float *normal)
+{
+    float n[3];
+    if (!normal) normal=n;
+    return ray_cast(a,b,hit,normal) && normal[1]>.65f && !last_hit_is_water();
+}
+
+static int drive_join_clear(const float *a, const float *b, float width, int checkDeck)
 {
     float length = dist2d(a, b);
     float rise = fabsf(a[1] - b[1]);
@@ -687,25 +702,29 @@ static int vnet_join_clear(const float *a, const float *b)
     if (length < 0.35f) return 1;
     float dx = (b[0] - a[0]) / length, dz = (b[2] - a[2]) / length;
     for (int side = -1; side <= 1; side++) {
-        float p[3] = {a[0] + dz * side, a[1] + 0.85f, a[2] - dx * side};
-        float q[3] = {b[0] + dz * side, b[1] + 0.85f, b[2] - dx * side};
+        float p[3] = {a[0] + dz * side * width, a[1] + 0.85f, a[2] - dx * side * width};
+        float q[3] = {b[0] + dz * side * width, b[1] + 0.85f, b[2] - dx * side * width};
         if (ray_cast(p, q, NULL, NULL)) return 0;
     }
     int ramp = rise > 1.5f;
     int samples = (int)ceilf(length / (ramp ? 2.0f : 4.0f));
-    for (int k = ramp ? 0 : 1; k < samples + ramp; k++) {
+    for (int k = ramp ? 0 : 1; k < samples + (ramp || checkDeck); k++) {
         float u = (float)k / samples;
         float x = a[0] + (b[0] - a[0]) * u, y = a[1] + (b[1] - a[1]) * u, z = a[2] + (b[2] - a[2]) * u;
         float start[3] = {x, y + 1.35f, z}, end[3] = {x, y - 1.1f, z};
-        if (!ray_cast(start, end, NULL, NULL)) return 0;
-        if (ramp) {
+        if (!road_surface(start, end, NULL, NULL)) return 0;
+        if (ramp || checkDeck) {
             for (int side=-1;side<=1;side+=2) {
-                float high[3]={x+dz*side,y+1.0f,z-dx*side}, low[3]={high[0],y-1.1f,high[2]};
-                if (!ray_cast(high,low,NULL,NULL)) return 0;
+                float high[3]={x+dz*side*width,y+1.0f,z-dx*side*width}, low[3]={high[0],y-1.1f,high[2]};
+                if (!road_surface(high,low,NULL,NULL)) return 0;
             }
         }
     }
     return 1;
+}
+static int vnet_join_clear(const float *a, const float *b)
+{
+    return drive_join_clear(a,b,1.f,0);
 }
 
 static int vnet_end_on_segment(const float *p, const float *a, const float *b)
@@ -964,8 +983,9 @@ static int climbing_towards(const float *last, const float *pos, const float *wa
     return forward > 0.3f && rise > 0.035f && rise < forward * 0.7f;
 }
 
+static void avoid_road(Drive *d, const float *point, ULONGLONG t);
 static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONGLONG t);   // below
-static int drawn_bypass(Bot *b, const float *pos, const float *block, float yaw);
+static int drawn_bypass(Bot *b, const float *pos, const float *block, float yaw, float width);
 
 static void drive_recovery_result(int i, Bot *b, Drive *d, const float *pos, ULONGLONG t)
 {
@@ -1016,17 +1036,15 @@ static int drive_journey(int i, Bot *b, Drive *d, void *v, const float *pos, ULO
         block[2] = pos[2] + 6.0f * cosf(yaw);
     }
     bot_outcome(i, issue == MOTION_LOOP ? "Road loop detected; finding another approach" : "Vehicle stalled; finding another approach", t);
-    if (drawn_bypass(b, pos, block, yaw)) {
+    if (d->onNet && drawn_bypass(b, pos, block, yaw, drive_shape(vehicle_name(v)).halfWidth)) {
         d->reverseUntil = d->cornerUntil = d->watchAt = 0;
         d->onNet = 1;
         d->queueAt = t + 150;
         H->log("drive recovery: %s connected to a different drawn lane", (char *)b->player + OFF_PLAYER_NAME);
     } else {
         memcpy(d->failedStart, block, 12);
-        memcpy(d->jam, block, 12);
-        d->retryStartUntil = d->alternateRoadUntil = d->jamUntil = t + 14000;
-        d->onNet = d->onLine = d->finalRun = 0;
-        d->roadGoal[0] = 0;
+        d->retryStartUntil = t + 14000;
+        avoid_road(d,block,t);
         b->npts = b->wp = 0;
         b->planAt = 0;
         nav_cancel_path(i);
@@ -1051,9 +1069,7 @@ static float drive_slot_room(const float *vp, float yaw, float nose, float width
             if (ray_cast(p, q, h, NULL) && !hit_breakable()) room = fminf(room, dist2d(p, h));
         }
     }
-    float a[3] = {vp[0] + dir * fx * (nose + 2.0f), vp[1] + 1.6f, vp[2] + dir * fz * (nose + 2.0f)};
-    float z[3] = {a[0], vp[1] - 1.8f, a[2]};
-    return ray_cast(a, z, NULL, NULL) ? room : 0;
+    return drive_supported(road_surface,vp,yaw,dir*(nose+2.f),width,0) ? room : 0;
 }
 
 static int drive_leave_slot(Bot *b, Drive *d, void *v, const float *vp, ULONGLONG t)
@@ -1070,7 +1086,7 @@ static int drive_leave_slot(Bot *b, Drive *d, void *v, const float *vp, ULONGLON
         float dl = 4, dr = 4;
         float center[3] = {vp[0], vp[1] + 0.9f, vp[2]};
         float nose = veh_nose(vehicle_name(v));
-        float width = strstr(vehicle_name(v), "MOTORCYCLE") ? 0.65f : 1.10f;
+        float width = drive_shape(vehicle_name(v)).halfWidth;
         solid_wall(center, -rx, -rz, width + 0.1f, 4, &dl);
         solid_wall(center, rx, rz, width + 0.1f, 4, &dr);
         float ahead = drive_slot_room(vp, yaw, nose, width, 1);
@@ -1109,6 +1125,81 @@ static int drive_leave_slot(Bot *b, Drive *d, void *v, const float *vp, ULONGLON
     d->progressAt = t;
     memcpy(d->progressPos, vp, 12);
     return 1;
+}
+
+// Keep a failed approach local to this drive. A vehicle-sized obstruction
+// need not sever the same grid link for infantry or other cars.
+static void avoid_road(Drive *d, const float *point, ULONGLONG t)
+{
+    ULONGLONG until = drive_remember(d->blocks,point,t);
+    if (until > d->alternateRoadUntil) d->alternateRoadUntil = until;
+    d->onNet = d->onLine = d->finalRun = 0;
+    d->roadGoal[0] = 0;
+    d->watchAt = d->cornerUntil = d->previewAt = d->laneUntil = 0;
+    d->queueAt = d->queueSince = d->blockStillSince = 0;
+    d->queueing = d->laneBlocked = 0;
+}
+
+static void start_reverse(Drive *d, const float *pos, ULONGLONG until, float turn, int turning)
+{
+    memcpy(d->reverseStart,pos,12);
+    d->reverseUntil = until;
+    d->reverseTurn = turn;
+    d->turningAround = turning;
+    d->rearAt = d->steerAt = 0;
+}
+
+static int reverse_tick(Bot *b, Drive *d, void *v, const float *vp, ULONGLONG t, DriveShape car)
+{
+    if (t >= d->reverseUntil) { d->turningAround = 0; return 0; }
+    float yaw = drive_yaw(d,v,t), err = 3.14f;
+    if (d->turningAround && b->wp>=0 && b->wp<b->npts && veh_xf_trusted(v)) {
+        const float *q = b->path+3*b->wp;
+        err = wrap_pi(atan2f(q[0]-vp[0],q[2]-vp[2])-yaw);
+    }
+    if (t >= d->rearAt) {
+        d->rearAt = t+150;
+        float nose = fmaxf(1.4f,veh_nose(vehicle_name(v))-.35f);
+        d->rearRoom = drive_slot_room(vp,yaw,nose,car.halfWidth,-1);
+        float center[3]={vp[0],vp[1]+1,vp[2]}, left=10, right=10;
+        solid_wall(center,-cosf(yaw),sinf(yaw),car.halfWidth,car.halfWidth+1.4f,&left);
+        solid_wall(center, cosf(yaw),-sinf(yaw),car.halfWidth,car.halfWidth+1.4f,&right);
+        float turn = d->reverseTurn;
+        if (g_strictRoutes && d->onNet && !d->turningAround) turn *= .25f;
+        d->rearSteer = drive_reverse_input(turn,left-car.halfWidth,right-car.halfWidth);
+    }
+    if (drive_reverse_done(d->rearRoom,d->speed,dist2d(vp,d->reverseStart),err,d->turningAround,car)) {
+        d->reverseUntil = t;
+        d->turningAround = 0;
+        return 0;
+    }
+    // Coast once moving backwards at speed. Keep braking forward motion.
+    float along=(vp[0]-d->reverseStart[0])*sinf(yaw)+(vp[2]-d->reverseStart[2])*cosf(yaw);
+    b->fwd = d->speed > 5 && along < -.5f ? 0.f : -1.f;
+    b->turn = d->rearSteer;
+    d->progressAt=t;
+    memcpy(d->progressPos,vp,12);
+    return 1;
+}
+
+// A preview may smooth a corner only if the shortcut fits on the same road.
+// Reuse the query briefly on subsequent ticks approaching that same point.
+static int preview_clear(Drive *d, const float *vp, const float *next, DriveShape car,
+                         const unsigned char *mask, int drawn, ULONGLONG t)
+{
+    if (t<d->previewAt && dist2d(d->previewFrom,vp)<.65f && dist2d(d->previewTo,next)<.4f &&
+        fabsf(next[1]-d->previewTo[1])<.4f && fabsf(vp[1]-d->previewFrom[1])<.4f)
+        return d->previewOK;
+    d->previewAt=t+110;
+    memcpy(d->previewFrom,vp,12);
+    memcpy(d->previewTo,next,12);
+    nav_set_path_mask(mask);
+    drive_apply_blocks(d->blocks,t,car);
+    int clear = drawn ? nav_segment_clear(NULL,vp,next) : nav_direct_route(g_nav,NULL,vp,next);
+    nav_set_vehicle_avoid(NULL,0);
+    nav_set_path_mask(NULL);
+    d->previewOK = clear && drive_join_clear(vp,next,car.halfWidth,1);
+    return d->previewOK;
 }
 
 #include "drive_speed.inc"
@@ -1169,12 +1260,12 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
            (d->roadGoal[0] && dist2d(vp,d->roadGoal)<12)){
             jobs_scan(t);
             float from[3],best=0,leg[3];
-            int start=road_point(vp,20,-1,1,NULL,from);
+            int start=road_point(vp,20,-1,1,NULL,from,drive_shape(vehicle_name(v)).halfWidth);
             int component=start>=0 && g_roadComponent?g_roadComponent[start]:-1;
             for(int k=0;k<jobs.n;k++){
                 ModeIcon *a=jobs.icons+k;
                 if(a->kind!=0 || dist2d(vp,a->p)<70)continue;
-                float q[3]; if(road_point(a->p,40,component,0,NULL,q)<0)continue;
+                float q[3]; if(road_point(a->p,40,component,0,NULL,q,0)<0)continue;
                 float cost=dist2d(vp,q)+((k+3*i+d->cruiseLeg)%5)*38;
                 if(dist2d(q,d->lastLeg)<45)cost*=.4f;
                 if(cost>best){best=cost;memcpy(leg,q,12);}
@@ -1262,6 +1353,9 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         if (coming) { d->progressAt = t; memcpy(d->progressPos, vp, 12); return 1; }
         if (t - d->startAt < 8000 && squad_coming(i, v, vp, t)) { b->why = "waiting for its squad"; d->progressAt = t; memcpy(d->progressPos, vp, 12); return 1; }   // (squad_board_call: up to 8 s)
     }
+    DriveShape car = drive_shape(vehicle_name(v));
+    // Back out before waiting for a replacement route. The path may already be empty.
+    if (reverse_tick(b,d,v,vp,t,car)) return 1;
     if (!pickup && drive_journey(i, b, d, v, vp, t)) return 1;
     if (pickup) d->journey.count = 0;
     if (drive_leave_slot(b, d, v, vp, t)) return 1;
@@ -1279,8 +1373,9 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         float nose = veh_nose(vehicle_name(v));
         float o[3] = { vp[0] + sinf(yw) * nose, vp[1] + 0.8f, vp[2] + cosf(yw) * nose }, e[3] = { o[0] + sinf(yw) * 8, o[1], o[2] + cosf(yw) * 8 }, h[3], hn[3];
         if (ray_cast(o, e, h, hn) && hn[1] < 0.8f && !hit_breakable() && dist2d(o, h) < 4 && fabsf(err) < 0.6f) stop = "something solid ahead";
-        float a[3] = { vp[0] + sinf(yw) * 7, vp[1] + 6.9f, vp[2] + cosf(yw) * 7 }, g0[3] = { a[0], vp[1] - 4.2f, a[2] };
-        if (!ray_cast(a, g0, h, NULL)) stop = "the ground drops away";
+        if (!drive_supported(road_surface,vp,yw,7,car.halfWidth,
+                             fmaxf(-3.f,fminf(3.f,(b->target[1]-vp[1])*7/fmaxf(7,toTarget)))))
+            stop = "the ground drops away";
         if (stop && toTarget > VEH_ARRIVE_M + 6 && d->approachRetries < 2) {
             memcpy(d->blockedApproach, vp, 12); d->approachRetries++;
             d->finalRun = d->onNet = 0; d->roadGoal[0] = 0; d->noRouteSince = 0;
@@ -1294,7 +1389,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
             return 1;
         }
         b->turn = fmaxf(-1, fminf(1, -err * 1.5f));
-        b->fwd = d->speed > (fabsf(err) > 0.6f ? 5.0f : 10.0f) ? 0 : 1;
+        b->fwd = d->speed > (fabsf(err) > 0.6f ? 5.0f : 10.0f) ? 0.f : 1.f;
         static ULONGLONG fl; if (t >= fl) { fl = t + 5000; H->log("drive: %s drives straight for its flag, %.0f m to go", (char *)b->player + OFF_PLAYER_NAME, toTarget); }
         return 1;
     }
@@ -1312,14 +1407,14 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
     int roadKeep = b->npts && b->wp < b->npts && dist2d(d->planGoal, b->target) < 40 && t < b->planAt + 60000;   // (same flag: the route it has, not a new one every 6 s)
     if ((!b->npts || b->wp >= b->npts || (t > b->planAt + 6000 && !roadKeep && (!netKeep || dist2d(d->netGoal, b->target) > 40))) && t > b->planAt + 1000) {
         float from[3], to[3];
-        int startNode = road_point(vp, 20, -1, 1, t < d->retryStartUntil ? d->failedStart : NULL, from);
+        nav_set_path_mask(mask); nav_set_vehicle_width(car.halfWidth);
+        drive_apply_blocks(d->blocks,t,car);
+        int startNode = road_point(vp,20,-1,1,t<d->retryStartUntil ? d->failedStart : NULL,from,car.halfWidth);
         int component = startNode >= 0 && g_roadComponent ? g_roadComponent[startNode] : -1;
         if (startNode < 0) memcpy(from, vp, 12);
-        if (road_point(b->target, 90, component, 0, d->approachRetries ? d->blockedApproach : NULL, to) < 0)
+        if (road_point(b->target, 90, component, 0, d->approachRetries ? d->blockedApproach : NULL, to, 0) < 0)
             memcpy(to, b->target, 12);
         memcpy(d->roadGoal, to, 12);
-        nav_set_path_mask(mask); nav_set_vehicle_width(1.3f);
-        nav_set_vehicle_avoid(t<d->jamUntil?d->jam:NULL,4.5f);
         nav_set_path_owner(i);
         vnet_sync(t);
         int vn, vnDeferred = 0;   // a saved vehicle route first
@@ -1349,7 +1444,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         int n = vnDeferred || (netKeep && !vn) ? 0 : vn ? vn : nav_find_path(g_nav, ray_cast, from[0], from[1], from[2], to[0], to[1], to[2], b->path, BRAIN_PATH_MAX);
         int deferred = vnDeferred || (netKeep && !vn) || (!n && nav_last_deferred());
         if (netKeep && !vn) b->planAt = t;
-        nav_set_path_owner(-1); nav_set_path_mask(NULL); nav_set_vehicle_avoid(NULL,0);
+        nav_set_path_owner(-1); nav_set_path_mask(NULL); nav_set_vehicle_avoid(NULL,0); nav_set_vehicle_width(1.5f);
         if (!n && !deferred) {
             if (t >= d->retryStartUntil && startNode >= 0) {
                 memcpy(d->failedStart, from, sizeof d->failedStart);
@@ -1359,7 +1454,8 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         if (n) {   // (the car moved on while the route was planned: pick it up at the nearest of its first points)
             d->retryStartUntil = d->cornerUntil = 0; d->repositionTries = 0; b->npts = n; b->planAt = t; d->noRouteSince = 0; memcpy(d->planGoal, b->target, 12);
             b->wp = 0;
-            if (!vn && n > 1 && dist2d(vp, b->path) < 4 && vnet_join_clear(vp, b->path + 3)) b->wp = 1;
+            d->previewAt = d->steerAt = 0;
+            if (!vn && n>1 && dist2d(vp,b->path)<4 && preview_clear(d,vp,b->path+3,car,mask,0,t)) b->wp=1;
         }
         else if (!deferred) { b->npts = 0; b->planAt = t; if (!d->noRouteSince) d->noRouteSince = t; }
     }
@@ -1383,15 +1479,14 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         return 1;
     }
     int strictNet = g_strictRoutes && d->onNet;
-    // (the tester 2026-11-12: "they should still use the routes I made - if I made a route it's 1000% safe") onNet means a route from <map>.vroutes - drawn by a person in game
-    // (!rec, !vsave) or in the 3D map, never learned or planned (learned roads are the road map). On one: no braking or backing off for walls / rocks ahead, no giving up.
+    // Keep drawn routes in order. Check ground and traffic on both route types.
     if (strictNet && !d->trustLogged) { d->trustLogged = 1; static unsigned tl; if (tl++ < 200) H->log("route: %s on a hand-made route, trusting it", (char *)b->player + OFF_PLAYER_NAME); }
     // Advance in route order. Proximity to a later leg at a fork or on
     // another deck is not progress along the current leg.
     int firstWaypoint = b->wp;
     while (b->wp < b->npts) {
         const float *q = b->path + 3 * b->wp;
-        float reached = strictNet && b->wp + 1 < b->npts ? 1.8f : 4.0f;
+        float reached = b->wp+1 < b->npts ? (strictNet ? 1.8f : 2.4f) : 4.f;
         if (dist2d(vp, q) <= reached && fabsf(vp[1]-q[1]) < 2.2f) { b->wp++; continue; }
         // A car can already be on the outbound lane without its centre ever touching the corner.
         if (b->wp + 1 < b->npts && dist2d(vp, q) < 12) {
@@ -1399,7 +1494,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
             float ahead[3];
             if (passed_on_grade(vp,q,out,2.8f,1.8f,5.0f,0.4f,ahead) &&
                 fabsf(wrap_pi(atan2f(out[0]-q[0],out[2]-q[2]) - drive_yaw(d,v,t))) < 0.8f &&
-                vnet_join_clear(vp,ahead)) { b->wp++; continue; }
+                preview_clear(d,vp,ahead,car,mask,strictNet,t)) { b->wp++; continue; }
         }
         if (fabsf(vp[1]-q[1])>2.2f) break;
         if (b->wp == 0 || b->wp + 1 >= b->npts) break;
@@ -1409,7 +1504,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         float along = ((vp[0] - q[0]) * dx + (vp[2] - q[2]) * dz) / len;
         float side = fabsf((vp[0] - q[0]) * dz - (vp[2] - q[2]) * dx) / len;
         if (along < 0 || side > 3.4f || dist2d(vp, q) > 7 ||
-            !vnet_join_clear(vp, next)) break;
+            !preview_clear(d,vp,next,car,mask,strictNet,t)) break;
         b->wp++;
     }
     for (int k = firstWaypoint > 0 ? firstWaypoint : 1; k < b->wp && k + 1 < b->npts; k++) {
@@ -1443,13 +1538,19 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         else b->fwd = 0;
         return 1;
     }
+    // Queue processing can reroute the driver. Choose the aim point afterwards.
+    if (t>=d->queueAt) { d->queueAt=t+150; route_queue(i,b,d,v,vp,t); }
+    if (!b->npts) { b->fwd=d->speed>2.5f ? -1.f : 0.f; return 1; }
     const float *aim = b->npts && b->wp < b->npts ? &b->path[b->wp * 3] : b->target;
     float pursuit[3];
-    if (strictNet && b->wp < b->npts) {
-        float left = fminf(14.0f, 6.0f + d->speed * 0.5f);
+    d->laneBlocked=0;
+    // Look ahead on grid paths too, but check any cut across a corner.
+    if (b->wp < b->npts) {
+        float left = fminf(16.f, 4.f + .4f*car.turnRadius + d->speed*.5f);
         if (d->cross > 2) left = fmaxf(3, left - d->cross * 1.4f);
         const float *prev = vp;
         memcpy(pursuit, aim, 12);
+        int shortcut=0;
         for (int k = b->wp; k < b->npts; k++) {
             const float *q = b->path + 3 * k;
             float seg = dist2d(prev, q);
@@ -1464,30 +1565,33 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
             }
             if (turn > 0.65f && k > b->wp) {
                 float distance = dist2d(vp, prev);
-                if (distance > fminf(6.0f, 3.4f + d->speed * 0.3f)) break;
-                amount = fminf(amount, turn > 1.15f ? 3.5f : 5.0f);
+                float entry = drive_turn_entry(car,turn,d->speed);
+                if (distance > entry) break;
+                amount = fminf(amount, fminf(5.f,entry*.8f));
             }
             float next[3];
             for (int axis = 0; axis < 3; axis++) next[axis] = prev[axis] + (q[axis] - prev[axis]) * amount / seg;
-            if (k > b->wp && turn > 0.65f && !vnet_join_clear(vp, next)) break;
+            if (k>b->wp) shortcut=1;
             memcpy(pursuit, next, 12);
             if (amount < seg || (k > b->wp && turn > 0.65f)) break;
             left -= seg;
             if (left < 0.2f) break;
             prev = q;
         }
+        // Validate the actual steering segment once, even on a dense series
+        // of short waypoints. Fall back to the current waypoint if obstructed.
+        if (shortcut && !preview_clear(d,vp,pursuit,car,mask,strictNet,t))
+            memcpy(pursuit,aim,12);
         aim = pursuit;
         if (t < d->laneUntil) {
             float dx = pursuit[0] - vp[0], dz = pursuit[2] - vp[2], length = hypotf(dx, dz);
             if (length > 1) {
                 float lane[3] = {pursuit[0] + dz / length * 3.5f, pursuit[1], pursuit[2] - dx / length * 3.5f};
-                if (vnet_join_clear(vp, lane)) memcpy(pursuit, lane, 12);
+                if (preview_clear(d,vp,lane,car,mask,strictNet,t)) memcpy(pursuit,lane,12);
+                else d->laneBlocked=1;
             }
         }
     }
-    if (t >= d->queueAt) { d->queueAt = t + 150; route_queue(i, b, d, v, vp, t); }
-
-    if(!b->npts){b->fwd=b->turn=0;return 1;}
     float err = wrap_pi(atan2f(aim[0] - vp[0], aim[2] - vp[2]) - drive_yaw(d, v, t));
     if (b->wp < b->npts && t >= d->watchAt) {
         const float *q = &b->path[3 * b->wp];
@@ -1506,14 +1610,14 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         d->watchAt = t + 250; memcpy(d->watchPos,vp,12); d->watchYaw = yaw;
         if (fabsf(d->watchArc) > 3.5f && d->watchTravel > 13) {
             H->log("drive: %s turned %.0f degrees without advancing waypoint %d, finding another road entry", (char *)b->player + OFF_PLAYER_NAME, fabsf(d->watchArc)*57.2958f, b->wp);
-            memcpy(d->failedStart, q, 12); d->retryStartUntil = d->alternateRoadUntil = t + 14000;
-            d->watchAt = 0; d->onNet = d->onLine = 0; d->roadGoal[0] = 0;
+            memcpy(d->failedStart,q,12); d->retryStartUntil=t+14000;
+            avoid_road(d,q,t);
             b->npts = b->wp = 0; b->planAt = 0; b->fwd = d->speed > 3 ? -0.5f : 0;
             nav_cancel_path(i); return 1;
         }
     }
-    // stuck: under 2 m in 3 s (forward or backing up - checked before either, the backing-up and boxed-in branches used to
-    // return first: a car stood 40 s against a wall "stuck 0") - back up steering the other way; four times and it walks
+    // Check progress even if a passing lane has been blocked for several
+    // seconds. A normal queue refreshes progressAt while it waits.
     if (t - d->progressAt > 3000 && t - d->startAt > 2500) {
         float yawNow = veh_yaw(v);
         if (moved < 0.01f && fabsf(wrap_pi(yawNow - d->stuckYaw)) < 1e-4f && !d->xfRejected) {   // not one bit of movement: wrong matrix?
@@ -1531,41 +1635,31 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
                 else vehicle_exit(b, t, d, "stuck");
                 return 1;
             }
-            int wasReversing = t < d->reverseUntil + 600;
-            d->reverseUntil = wasReversing ? 0 : t + 2000 + d->stuck * 500;   // backing up didn't work either: try forwards
-            d->reverseTurn = d->reverseTurn > 0 ? -1.0f : 1.0f;
-            if (!strictNet) {   // (on a route: back up and on along it - nothing written off, no other way picked)
-            if (g_nav && !g_navBuilding) nav_block_towards(g_nav, vp[0], vp[1], vp[2], aim[0], aim[2]);
-            b->npts = 0;   // and plan again from where it ends up
+            float turn = d->freeL > d->freeR ? 1.f : -1.f;
+            if (fabsf(d->freeL-d->freeR)<1) turn = d->reverseTurn>0 ? -1.f : 1.f;
+            start_reverse(d,vp,t+2200,turn,0);
+            if (!strictNet || d->stuck>=3) {
+                float yaw=drive_yaw(d,v,t);
+                float block[3]={vp[0]+6*sinf(yaw),vp[1],vp[2]+6*cosf(yaw)};
+                avoid_road(d,block,t);
+                b->wp=b->npts=0; b->planAt=0; nav_cancel_path(i);
             }
+            d->progressAt=t; memcpy(d->progressPos,vp,12);
+            return 1;
         } else if (moved > 8 || climbing) d->stuck = 0;
         memcpy(d->progressPos, vp, 12); d->progressAt = t;
     }
-    // backing up after a hit
-    // (on a route it backs up nearly straight and stops 6 m off the line; time spent backing up is not judged as stuck)
-    if (t < d->reverseUntil && strictNet && !d->turningAround && d->cross > 6) d->reverseUntil = 0;
-    if (t < d->reverseUntil) {
-        if (t >= d->rearAt) {
-            d->rearAt = t + 180;
-            d->rearRoom = drive_slot_room(vp, drive_yaw(d, v, t), fmaxf(1.4f, veh_nose(vehicle_name(v)) - 0.35f),
-                                          strstr(vehicle_name(v), "MOTORCYCLE") ? 0.65f : 1.1f, -1);
-        }
-        if (d->rearRoom < 1.4f + d->speed * 0.35f) d->reverseUntil = 0;
+    if (d->laneBlocked || d->queueing) {
+        b->fwd = d->speed > 2.5f ? -1.f : 0;
+        b->turn = 0;
+        return 1;
     }
-    int sideWalls = 0;
-    if (t < d->reverseUntil) {   // (0.4.5: walls close on both sides - back out straight; turning while reversing scraped the garage walls)
-        float yw = drive_yaw(d, v, t), rx = cosf(yw), rz = -sinf(yw), h[3], c0[3] = { vp[0], vp[1] + 1.0f, vp[2] };
-        float sl[3] = { c0[0] - rx * 1.3f, c0[1], c0[2] - rz * 1.3f }, sr[3] = { c0[0] + rx * 1.3f, c0[1], c0[2] + rz * 1.3f };
-        float cl[3] = { c0[0] - rx * 2.8f, c0[1], c0[2] - rz * 2.8f }, cr[3] = { c0[0] + rx * 2.8f, c0[1], c0[2] + rz * 2.8f };
-        sideWalls = solid_wall(c0, -rx, -rz, 1.3f, 2.8f, NULL) && solid_wall(c0, rx, rz, 1.3f, 2.8f, NULL); (void)sl; (void)sr; (void)cl; (void)cr; (void)h;
-    }
-    if (t < d->reverseUntil) { b->fwd = -1; b->turn = sideWalls ? 0 : strictNet && !d->turningAround ? d->reverseTurn * 0.25f : d->reverseTurn; d->progressAt = t; memcpy(d->progressPos, vp, 12); return 1; }
-    d->turningAround = 0;
-    if (d->queueing) { b->fwd = d->speed > 2.5f ? -1.f : 0; b->turn = 0; return 1; }   // waiting its turn
     // The way on is behind the car: a three-point turn (back up turning, then forwards) rather than circling forwards
     // into the kerb (cars stood with the route behind them, err 2.2 - 2.3).
     if (fabsf(err) > 2.2f && t > d->turnAroundAt && t - d->startAt > 2500 && (veh_xf_trusted(v) || (d->motionAt && t - d->motionAt < 1500))) {   // (only with a fresh heading)
-        d->turnAroundAt = t + 6000; d->reverseUntil = t + (strictNet ? 3500 : 1800); d->turningAround = strictNet; d->reverseTurn = err > 0 ? 1.0f : -1.0f;
+        if (d->speed>4) { b->fwd=-1; b->turn=0; return 1; }
+        d->turnAroundAt = t+6000;
+        start_reverse(d,vp,t+3000,err>0 ? 1.f : -1.f,1);
         d->rearAt = 0; b->fwd = 0; b->turn = d->reverseTurn; return 1;
     }
     {   // a car whose heading isn't confirmed yet: 2 s straight ahead first, to see which way "forward" goes
@@ -1587,7 +1681,9 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
             if (rs && !IsBadReadPtr(rs, 0x400)) { const float *sp = soldier_pos(rs); H->log("drive:   (driver's soldier at %.1f %.1f %.1f, car %.1f %.1f %.1f)", sp[0], sp[1], sp[2], vp[0], vp[1], vp[2]); }
         }
     }
-    { float de = wrap_pi(err - d->prevErr); d->prevErr = err; b->turn = strictNet ? fmaxf(-1, fminf(1, -err * 1.5f - de * 2.0f)) : fmaxf(-1, fminf(1, -err * 2.0f)); }   // (damped on a route: no weaving)
+    float dt = d->steerAt ? (t-d->steerAt)*.001f : 0;
+    b->turn = drive_steer(err,d->prevErr,d->lastSteer,d->speed,dt);
+    d->steerAt=t; d->prevErr=err;
     {   // does +turn really lower the heading? Counted while under way, logged every 50 samples.
         static unsigned stLow, stHigh, stLines; float yn = drive_yaw(d, v, t);
         if (!d->stAt) { d->stAt = t; d->stYaw = yn; d->stTurn = 0; d->stN = 0; }
@@ -1608,35 +1704,38 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
                                        d->speed, vmax, &bend, &bendAt);
         if (bend > 1.0f && t >= d->junctionLogAt) { d->junctionLogAt = t + 4000; static unsigned jl; if (jl++ < 200) H->log("junction: %s - a %.0f degree turn %.0f m ahead at %.1f m/s, slowing to %.0f", (char *)b->player + OFF_PLAYER_NAME, bend * 57.3f, bendAt, d->speed, vwant); }
         if (fabsf(err) > 1.0f) vwant = fminf(vwant, 6.0f);
-        int following = strictNet && d->queueGap <= DRIVE_QUEUE_REACH;
+        int following = d->queueGap <= DRIVE_QUEUE_REACH;
         float followLimit = following ? drive_follow_limit(d->queueGap, d->speed, d->queueLead) : vmax;
         vwant = fminf(vwant, followLimit);
         if (strictNet && d->cross > 3) vwant = fminf(vwant, d->cross > 8 ? 7.0f : 11.0f);
-        if (strictNet && d->footAhead < 10) vwant = fminf(vwant, 5.0f);
+        if (d->footAhead > 0 && d->footAhead < 10) vwant = fminf(vwant, 5.0f);
         if (d->freeC < 13.5f) vwant = fminf(vwant, d->freeC < 6 ? fmaxf(3.0f, d->freeC * 0.8f) : 8.0f);
         if (following && d->speed > followLimit + 2.f && d->speed > 2.5f) b->fwd = -1.f;
         else if (d->speed > vwant + (bend > 1.0f || following ? 0.9f : 3.0f)) b->fwd = (t / 200) % 2 && d->speed > 2.5f ? -0.6f : 0;
         else if (d->speed > vwant) b->fwd = 0;
     }
-    // Ground check 6 and 10 m ahead, every 150 ms (from earlier development code; the tester 2026-11-05: "drove next to the bridge into the water").
-    // The planner never routes over water, but a car drives straight from point to point and can leave a bridge between
-    // them. A ray down from 2 m up must meet ground within reach of the car's level - water (rays go through it) or a
-    // drop-off reads as none: back up turning away, block that way in the grid, plan again.
-    if (t >= d->edgeAt && !(strictNet && d->cross < 4)) {   /* (right on the drawn line: the line is the ground) */
-        d->edgeAt = t + 150;
-        float yw = drive_yaw(d, v, t); int edge = 0;
-        for (int r = 6; r <= 10 && !edge; r += 4) {
-            float a[3] = { vp[0] + sinf(yw) * r, vp[1] + 2.0f + 0.7f * r, vp[2] + cosf(yw) * r }, e[3] = { a[0], vp[1] - 1.0f - 0.45f * r, a[2] }, h[3];   // (a 29 degree slope down is still road. Starts high enough for a 35 degree slope up: from 2 m over the car the ray began under the road on any hill - "no ground", back off)
-            if (!ray_cast(a, e, h, NULL)) edge = r;
+    // Check both wheel tracks even on a drawn bridge. A far gap may just
+    // be the outside of an upcoming bend: slow first, reroute on a near gap.
+    if (t >= d->edgeAt) {
+        d->edgeAt = t+150;
+        float yaw=drive_yaw(d,v,t);
+        float nearDist=veh_nose(vehicle_name(v))+1.6f;
+        float farDist=fmaxf(nearDist+2,fminf(14.f,7.f+.4f*d->speed));
+        float slope=(aim[1]-vp[1])/fmaxf(1.f,dist2d(vp,aim));
+        slope=fmaxf(-.45f,fminf(.45f,slope));
+        float previewYaw=yaw+fmaxf(-.5f,fminf(.5f,err*.6f));
+        if (!drive_supported(road_surface,vp,yaw,nearDist,car.halfWidth,nearDist*slope)) {
+            float edge[3]={vp[0]+sinf(yaw)*nearDist,vp[1],vp[2]+cosf(yaw)*nearDist};
+            avoid_road(d,edge,t);
+            b->wp=b->npts=0; b->planAt=0; nav_cancel_path(i);
+            start_reverse(d,vp,t+1600,d->reverseTurn>0 ? -1.f : 1.f,0);
+            b->why="backing away from road edge";
+            b->fwd=d->speed>2.5f ? -1.f : 0;
+            return 1;
         }
-        if (edge) {
-            d->reverseUntil = t + 1500; d->reverseTurn = d->reverseTurn > 0 ? -1.0f : 1.0f;
-            if (!strictNet) { b->npts = 0; b->planAt = 0;
-            if (g_nav && !g_navBuilding) nav_block_towards(g_nav, vp[0], vp[1], vp[2], vp[0] + sinf(yw) * 10, vp[2] + cosf(yw) * 10); }
-            static unsigned el; if (el++ < 40) H->log("drive: %s - no ground %d m ahead at %.0f %.0f (water / drop): backs off", (char *)b->player + OFF_PLAYER_NAME, edge, vp[0], vp[2]);
-            d->rearAt = 0; b->fwd = 0; b->turn = d->reverseTurn; return 1;
-        }
+        d->edgeSlow = !drive_supported(road_surface,vp,previewYaw,farDist,car.halfWidth,farDist*slope);
     }
+    if (d->edgeSlow && d->speed>4) b->fwd=d->speed>7 ? -1.f : 0;
     // Look ahead (every 150 ms): three rays at bumper height from the front of the car - straight on and 20 degrees
     // either side, 14 m. Something straight ahead: steer for the side that's clearer and ease off; boxed in within 5 m:
     // back up (reversing steers the other way).
@@ -1671,27 +1770,30 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
             int otherBot = -1;
             for (int o = 0; o < H->botCount; o++) if (H->bots[o] == pl) otherBot = o;
             if (dd < 7 && !(v2 && otherBot >= 0 && otherBot > i)) yieldNow = 1;   // (a bot car with a higher number waits for us)
-            float a2 = (rel > 0 ? -1.0f : 1.0f) * (1.0f - dd / 14);   // (positive turn input = lower heading: away from something on the right)
+            float a2 = drive_avoid_input(rel,dd,free[0],free[2]);
             if (fabsf(a2) > fabsf(avoid)) avoid = a2;
         }
         d->footAhead = footAhead;
-        if (strictNet) yieldNow = 0;   // (on a route: route_queue waits)
+        if (strictNet && footAhead>=7) yieldNow = 0;   // route_queue handles other cars
         if (yieldNow) { if (!d->yieldSince) d->yieldSince = t; } else d->yieldSince = 0;
         d->yield = yieldNow && t - d->yieldSince < 4000;
         d->avoidTurn = avoid;
         d->freeC = free[1]; d->freeL = free[0]; d->freeR = free[2];
     }
-    if (strictNet && t >= d->passUntil) {   // on a route: the route, and stop rather than swerve
+    if (d->footAhead < 7 && d->yield) {
+        b->fwd=d->speed>2.5f ? -1.f : 0;
+        b->turn=0;
+    } else if (strictNet && t >= d->passUntil) {   // keep a drawn lane when it is clear
         // (0.4.7: on its hand-made line nothing static is in the way - the person who drew it drove it. Off the line by 4 m+ it still stops short of walls.)
         if (d->cross >= 4) {
-            if (d->freeC < 4 && d->freeL < 5 && d->freeR < 5) { d->reverseUntil = t + 1500; d->reverseTurn = d->freeL > d->freeR ? 1.0f : -1.0f; d->freeC = 14; b->fwd = 0; return 1; }
+            if (d->freeC < 4 && d->freeL < 5 && d->freeR < 5) { start_reverse(d,vp,t+1500,d->freeL>d->freeR ? 1.f : -1.f,0); d->freeC = 14; b->fwd = 0; return 1; }
             if (d->freeC < 5 && (t / 250) % 2) b->fwd = d->speed > 2.5f ? -0.5f : 0.0f;
         }
     }
     else if (d->yield) { b->fwd = (t / 300) % 2 ? -0.3f : 0; b->turn = 0; }
     else if (d->avoidTurn != 0 && d->freeC >= 4) b->turn = fmaxf(-1, fminf(1, b->turn + d->avoidTurn * 1.5f));
     else if (d->freeC < 10) {
-        if (d->freeC < 4 && d->freeL < 5 && d->freeR < 5) { d->reverseUntil = t + 1500; d->reverseTurn = d->freeL > d->freeR ? 1.0f : -1.0f; d->freeC = 14; b->fwd = 0; return 1; }
+        if (d->freeC < 4 && d->freeL < 5 && d->freeR < 5) { start_reverse(d,vp,t+1500,d->freeL>d->freeR ? 1.f : -1.f,0); d->freeC = 14; b->fwd = 0; return 1; }
         // the side with more room: r = 0 is yaw - 0.35 (a lower heading: positive turn input), r = 2 is yaw + 0.35
         b->turn = d->freeL > d->freeR ? 1.0f : -1.0f;
         if (d->freeC < 5 && (t / 250) % 2) b->fwd = -0.5f;   // (brake taps close to something; partial throttle does nothing)
@@ -1701,7 +1803,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
     if (!d->checkedFront) {
         d->checkedFront = 1;
         float yaw = drive_yaw(d, v, t), nf = veh_nose(vehicle_name(v)), f[3] = { vp[0] + sinf(yaw) * nf, vp[1] + 0.8f, vp[2] + cosf(yaw) * nf }, e[3] = { f[0] + sinf(yaw) * 3, f[1], f[2] + cosf(yaw) * 3 };
-        if (ray_cast(f, e, NULL, NULL) || fabsf(err) > 1.8f) { d->reverseUntil = t + 1800; d->reverseTurn = err > 0 ? 1.0f : -1.0f; return 1; }
+        if (ray_cast(f, e, NULL, NULL) || fabsf(err) > 1.8f) { start_reverse(d,vp,t+1800,err>0 ? 1.f : -1.f,0); b->fwd=0; return 1; }
     }
 
     return 1;
@@ -1763,70 +1865,15 @@ static float route_gap(const Bot *b, const float *from, const float *q, float si
 // Waiting its turn (from earlier development code): the nearest vehicle on the route ahead within 38 m. The driver stops 9 m behind it.
 // Two that each have the other on their route: the lower bot number goes, a human always. Coming straight at each other:
 // both keep right and pass. One ahead that has not moved for 20 s (an empty parked one: 5 s) is passed by steering round it.
-static int bypass_blocked(const float *a,const float *z,const float *block,float radius)
-{
-    float dx=z[0]-a[0],dz=z[2]-a[2],len=dx*dx+dz*dz;
-    float u=len>0.001f?fmaxf(0,fminf(1,((block[0]-a[0])*dx+(block[2]-a[2])*dz)/len)):0;
-    return fabsf(a[1]+u*(z[1]-a[1])-block[1])<2.8f &&
-        hypotf(a[0]+u*dx-block[0],a[2]+u*dz-block[2])<radius;
-}
-static int drawn_bypass(Bot *b, const float *pos, const float *block, float yaw)
-{
-    if(!g_vgN || !g_vgLinks || b->wp>=b->npts)return 0;
-    int rejoin=b->wp;
-    while(rejoin<b->npts && (dist2d(pos,b->path+3*rejoin)<dist2d(pos,block)+7 ||
-          bypass_blocked(b->path+3*rejoin,b->path+3*rejoin,block,5)))rejoin++;
-    if(rejoin>=b->npts)return 0;
-    const float *goal=b->path+3*rejoin;
-    int end=-1,start=-1;float endDist=2.2f;
-    float forwardX=sinf(yaw), forwardZ=cosf(yaw);
-    int joins[6];float costs[6];
-    for (int j=0;j<6;j++) { joins[j]=-1;costs[j]=24; }
-    for(int k=0;k<g_vgN;k++){
-        const float *p=g_vgP[k];float d=dist2d(pos,p),e=dist2d(goal,p);
-        if(e<endDist && fabsf(goal[1]-p[1])<1.5f){end=k;endDist=e;}
-        if (d > 18 || fabsf(p[1]-pos[1]) >= 2 || bypass_blocked(pos,p,block,4)) continue;
-        float forward=(p[0]-pos[0])*forwardX+(p[2]-pos[2])*forwardZ;
-        if (forward < -2) continue;
-        float score=d + (d > 0.5f ? 6.0f*(1.0f-forward/d) : 1.0f);
-        for (int j=0;j<6;j++) if (score < costs[j]) {
-            for (int q=5;q>j;q--) { joins[q]=joins[q-1];costs[q]=costs[q-1]; }
-            joins[j]=k;costs[j]=score;break;
-        }
-    }
-    if (end<0) return 0;
-    for (int j=0;j<6 && joins[j]>=0;j++) {
-        if (joins[j]!=end && vnet_join_clear(pos,g_vgP[joins[j]])) { start=joins[j];break; }
-    }
-    if (start<0) return 0;
-    static int parent[VG_MAX],open[VG_MAX];
-    for(int k=0;k<g_vgN;k++)parent[k]=-1;
-    int n=1;open[0]=start;parent[start]=start;
-    for(int qi=0;qi<n && parent[end]<0;qi++){
-        int a=open[qi];
-        for(int e=g_vgLinkStart[a];e<g_vgLinkStart[a+1];e++){
-            int z=g_vgLinks[e];
-            if(parent[z]>=0 || bypass_blocked(g_vgP[a],g_vgP[z],block,4))continue;
-            parent[z]=a;open[n++]=z;
-        }
-    }
-    if(parent[end]<0 || !vnet_join_clear(g_vgP[end],goal))return 0;
-    int rev[BRAIN_PATH_MAX],count=0,k=end;
-    while(k!=start && count<BRAIN_PATH_MAX-1){rev[count++]=k;k=parent[k];}
-    if(k!=start)return 0;
-    rev[count++]=start;
-    int tail=b->npts-rejoin;if(count+tail>BRAIN_PATH_MAX)return 0;
-    memmove(b->path+3*count,goal,12*tail);
-    for(int j=0;j<count;j++)memcpy(b->path+3*j,g_vgP[rev[count-j-1]],12);
-    b->wp=0;b->npts=count+tail;return 1;
-}
+#include "drive_bypass.inc"
+
 static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONGLONG t)
 {
     const float *block=NULL;
     float gap = 99, blockSpeed = 0; int parked = 0, wasQueueing = d->queueing;
     d->queueGap = 99; d->queueLead = 0; d->queueing = 0;
-    if (!g_vehQueue || !d->onNet || !b->npts || b->wp >= b->npts || t < d->passUntil) { d->queueSince = d->blockStillSince = 0; return; }
-    float side = 3.0f;
+    if (!g_vehQueue || !b->npts || b->wp<0 || b->wp >= b->npts || t < d->passUntil) { d->queueSince = d->blockStillSince = 0; return; }
+    float side = drive_shape(vehicle_name(v)).halfWidth + 1.7f;
     for (int j = 0; j < g_playerCount; j++) {
         void *pl = g_players[j];
         if (pl == b->player) continue;
@@ -1841,7 +1888,10 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
         float sp2 = sqrtf(w[0] * w[0] + w[1] * w[1]), dd = dist2d(vp, q);
         int mutual = ob >= 0 && g_drv[ob].veh == v2 && g_bot[ob].npts && g_bot[ob].wp < g_bot[ob].npts && route_gap(&g_bot[ob], q, vp, side, DRIVE_QUEUE_REACH) >= 0;
         int comingAtMe = dd > 0.5f && sp2 > 1.0f && w[0] * (vp[0] - q[0]) / dd + w[1] * (vp[2] - q[2]) / dd > 0.7f * sp2;
-        if (comingAtMe || (mutual && i < ob)) { if (g < 24) d->laneUntil = t + 1500; continue; }
+        if (comingAtMe || (mutual && i < ob)) {
+            if (g < 24) d->laneUntil = t + 1500;
+            continue;
+        }
         if (g < gap) {
             gap = g; block = q; blockSpeed = sp2; parked = 0;
             float away = (w[0]*(q[0]-vp[0]) + w[1]*(q[2]-vp[2])) / fmaxf(dd, .5f);
@@ -1851,22 +1901,44 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
     for (int k = 0; k < g_knownVehN; k++) {
         KnownVeh *kv = &g_knownVeh[k];
         if (kv->v == v || kv->occupied || t - kv->seenAt > 3000 || dist2d(vp, kv->pos) > DRIVE_QUEUE_REACH + 2 || name_is_air(kv->name)) continue;
-        float g = route_gap(b, vp, kv->pos, 2.2f, DRIVE_QUEUE_REACH);
+        float g = route_gap(b, vp, kv->pos, side-.6f, DRIVE_QUEUE_REACH);
         if (g >= 0 && g < gap) { gap = g; block=kv->pos; blockSpeed = 0; parked = 1; d->queueLead = 0; }
     }
     // Yield before converging paths reach the same lane, including garage exits.
     for(int j=0;j<H->botCount;j++){
-        Bot *other=g_bot+j;Drive *lead=g_drv+j;
+        Bot *other=g_bot+j;Drive *lead=g_drv+j;int otherSeat=-1;
         if(j==i || !other->alive || !other->inVehicle || !other->player || other->player!=H->bots[j] ||
-           !lead->veh || player_vehicle(other->player,NULL)!=lead->veh || !lead->onNet || other->wp<0 || other->wp>=other->npts)continue;
+           !lead->veh || lead->veh==v || player_vehicle(other->player,&otherSeat)!=lead->veh ||
+           otherSeat!=0 || other->wp<0 || other->wp>=other->npts)continue;
         const float *here=veh_pos(lead->veh);
-        if(!here || dist2d(vp,here)>30 || fabsf(vp[1]-here[1])>4)continue;
+        if(!here || dist2d(vp,here)>43 || fabsf(vp[1]-here[1])>6)continue;
+        if(lead->queueing && t-lead->queueSince>4000)continue;
+        // Predict crossings between waypoints. Keep the existing merge
+        // check below for parallel lanes that converge without intersecting.
+        const float *a=vp;
+        float along=0; int crossing=0;
+        for (int k=b->wp;k<b->npts && k<b->wp+3 && along<30;++k) {
+            const float *z=b->path+3*k,*c=here;
+            float travel=0;
+            for (int m=other->wp;m<other->npts && m<other->wp+3 && travel<30;++m) {
+                const float *e=other->path+3*m;
+                float mine,theirs;
+                if (drive_crossing(a,z,c,e,&mine,&theirs) && mine+along<=30 && theirs+travel<=30) {
+                    crossing=1;
+                    if (mine+along<gap && drive_yield_at_crossing(mine+along,theirs+travel,d->speed,lead->speed,i,j)) {
+                        gap=mine+along; block=here; blockSpeed=lead->speed; parked=0; d->queueLead=0;
+                    }
+                }
+                travel+=dist2d(c,e); c=e;
+            }
+            along+=dist2d(a,z); a=z;
+        }
+        if (crossing) continue;  // avoid applying a second, conflicting priority at the same junction
         for(int k=b->wp;k<b->npts && k<b->wp+4;k++){
             const float *merge=b->path+3*k;float mine=dist2d(vp,merge);
             if(mine<6 || mine>22)continue;
             float theirs=route_gap(other,here,merge,2.4f,24);
             if(theirs<0 || (theirs>mine-3 && (theirs>mine+3 || j>i)))continue;
-            if(lead->queueing && t-lead->queueSince>4000)continue;
             if(mine<gap){gap=mine;block=here;blockSpeed=lead->speed;parked=0;d->queueLead=0;}
             break;
         }
@@ -1875,13 +1947,14 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
     if (gap >= (wasQueueing ? 13.f : 11.5f)) { d->queueSince = d->blockStillSince = 0; return; }
     if (blockSpeed > 1.5f) d->blockStillSince = 0; else if (!d->blockStillSince) d->blockStillSince = t;
     if (d->blockStillSince && t - d->blockStillSince > (parked ? 5000u : 20000u)) {
-        if(block && drawn_bypass(b,vp,block,drive_yaw(d,v,t))){
+        if(block && d->onNet && drawn_bypass(b,vp,block,drive_yaw(d,v,t),drive_shape(vehicle_name(v)).halfWidth)){
             d->queueSince=d->blockStillSince=0;d->queueGap=99;d->passUntil=t+450;
+            d->previewAt=d->laneUntil=d->watchAt=0;
             b->why="taking side street";return;
         }
         if(block && g_nav && !g_navBuilding){
-            memcpy(d->jam,block,12);d->jamUntil=d->alternateRoadUntil=t+20000;
-            d->onNet=d->onLine=0;b->wp=b->npts=0;b->planAt=0;nav_cancel_path(i);
+            avoid_road(d,block,t);
+            b->wp=b->npts=0;b->planAt=0;nav_cancel_path(i);
         }
         d->queueSince=d->blockStillSince=0;d->queueGap=0;d->queueing=1;
         static unsigned pl; if (pl++ < 40) H->log("queue: %s has waited long enough behind a %s vehicle at %.0f %.0f - goes round it", (char *)b->player + OFF_PLAYER_NAME, parked ? "parked" : "stopped", vp[0], vp[2]);

@@ -36,7 +36,7 @@ static int check_map(NavGrid *g, const unsigned char *mask)
     enum { TRIALS = 128 };
     int size = g->w*g->h*L, len = 0, stamp = 0;
     int *nodes = malloc(size*sizeof(int)), *seen = calloc(size,sizeof(int));
-    int reached = 0, invalid = 0, partial = 0, missing = 0;
+    int reached = 0, legs = 0, invalid = 0, partial = 0, missing = 0;
     int ok = 0;
     if (!nodes || !seen) goto done;
     for (int i=0; i<size; ++i) if (mask[i]) nodes[len++] = i;
@@ -68,10 +68,14 @@ static int check_map(NavGrid *g, const unsigned char *mask)
         if (nav_last_partial() || memcmp(out+3*(n-1),b,sizeof b)) { ++partial; continue; }
         ++reached;
         // A* can succeed even when smoothing sends the car across a median.
-        if (!nav_direct_route(g,NULL,a,out)) ++invalid;
+        for (int k=0; k<n; ++k) {
+            const float *from = k ? out+3*(k-1) : a;
+            ++legs;
+            if (!nav_direct_route(g,NULL,from,out+3*k)) ++invalid;
+        }
     }
-    printf("%d sampled, %d reached, %d invalid first legs, %d partial, %d missing\n",
-           TRIALS,reached,invalid,partial,missing);
+    printf("%d sampled, %d reached, %d segments, %d invalid, %d partial, %d missing\n",
+           TRIALS,reached,legs,invalid,partial,missing);
     ok = reached==TRIALS && !invalid;
 done:
     nav_cancel_paths();

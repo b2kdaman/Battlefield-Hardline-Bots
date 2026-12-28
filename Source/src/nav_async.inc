@@ -17,7 +17,7 @@ typedef struct NavRequest {
     double lastUsed;
     double startedAt;
     float source[3], target[3], prefixPos[3], fromPos[3];
-    float vehicleWidth,vehicleAvoid[4];
+    float vehicleWidth,vehicleAvoid[NAV_VEHICLE_AVOIDS][4];
     float points[NAV_MAX_OUT*3];
     short links[NAV_MAX_OUT];
     char error[128];
@@ -228,7 +228,7 @@ static int request_rescue(NavRequest *q,double deadline)
                fabsf(g->height[node]-g->height[origin])>1.5f)continue;
             float p[3];node_pos(g,node,p);
             if(q->mask){g_pathMask=NULL;int connected=straight_walkable(g,origin,node);g_pathMask=savedMask;if(!connected)continue;}
-            if(q->ray && !nav_segment_clear(q->ray,q->source,p))continue;
+            if(!nav_segment_clear(q->ray,q->source,p))continue;
             q->rescueAttempts++;q->prefix=1;memcpy(q->prefixPos,p,12);
             return request_begin(q);
         }
@@ -403,7 +403,7 @@ static void request_advance(NavRequest *q,double deadline)
                 q->links[q->n]=-1;memcpy(q->fromPos,o,12);q->n++;
             }
         }
-        if(q->mask && (q->ray || g_vehicleAvoid[3]>0)){
+        if(q->mask && (q->ray || g_vehicleAvoid[0][3]>0)){
             float to[3];node_pos(g,q->nodes[q->next],to);
             if(!nav_segment_clear(q->ray,q->fromPos,to)){
                 int from=q->anchor>=0?q->nodes[q->anchor]:q->start;
@@ -443,7 +443,7 @@ void nav_process_paths(double maxMs)
         }
         NavRequest *q=&g_requests[g_activeRequest];
         if(q->serial!=q->grid->serial){request_clear(g_activeRequest);continue;}
-        const unsigned char *saved=g_pathMask;int longSaved=g_longLegs;float widthSaved=g_vehicleWidth,avoidSaved[4];memcpy(avoidSaved,g_vehicleAvoid,sizeof avoidSaved);
+        const unsigned char *saved=g_pathMask;int longSaved=g_longLegs;float widthSaved=g_vehicleWidth,avoidSaved[NAV_VEHICLE_AVOIDS][4];memcpy(avoidSaved,g_vehicleAvoid,sizeof avoidSaved);
         g_pathMask=q->mask;g_longLegs=q->longLegs;g_vehicleWidth=q->vehicleWidth;memcpy(g_vehicleAvoid,q->vehicleAvoid,sizeof g_vehicleAvoid);
         request_advance(q,deadline);
         g_pathMask=saved;g_longLegs=longSaved;g_vehicleWidth=widthSaved;memcpy(g_vehicleAvoid,avoidSaved,sizeof g_vehicleAvoid);
