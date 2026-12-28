@@ -36,6 +36,7 @@ typedef struct Settings {
 static Settings g_set = { 2, 1, 0.3f, 1, 1, 0, 1 };
 static int variedBots=1;
 
+static int g_hotwireDriving=1, g_hotwireTrace;
 static int g_heliMode;   // drive.inc
 static int g_spawnSeatPctIni = 0;
 static int g_vehDmgHumansPct = 100; static float g_mgScale = 2.0f;   // MgDamageScale: what a bot on a vehicle gun seat deals, x   // core.c h_onDamage: damage a bot in a vehicle does to a human player, percent   // spawnseat.inc
@@ -79,6 +80,8 @@ static void settings_load(void)
     g_set.defendShare = fmaxf(0, fminf(0.8f, (float)atof(v)));
     g_set.combat = GetPrivateProfileIntA("Thugbot", "Combat", 1, path);
     g_set.peek = GetPrivateProfileIntA("Thugbot", "Peek", 1, path);
+    g_hotwireDriving=GetPrivateProfileIntA("Thugbot","HotwireDriving",1,path)!=0;
+    g_hotwireTrace=GetPrivateProfileIntA("Thugbot","HotwireTrace",0,path)!=0;
     g_set.vehicles = GetPrivateProfileIntA("Thugbot", "Vehicles", 0, path);
     teamChatEnabled = GetPrivateProfileIntA("Thugbot","BotChat",1,path)!=0;
     botBanter = GetPrivateProfileIntA("Thugbot","BotBanter",1,path)!=0;

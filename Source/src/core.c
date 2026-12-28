@@ -506,6 +506,7 @@ static volatile LONG g_ctfScanDo;   // "ctfscan" (run on the game thread in brai
 
 // "players": every pseudo-player's ServerPlayer (0x2000 bytes each) to Thugbot_players.bin, to find fields such as
 // the team by comparing against RCON's listPlayers.
+static volatile LONG g_hotwireDump;
 static volatile LONG g_playersDump, g_botsDump, g_combatDump, g_iniReload, g_doorsDump;
 // "yawtest": can a soldier's heading be set by writing it (instead of turn input)? For the soldiers whose turn input is
 // ignored. Logs the yaw field, the rotation row heading and the walking direction while it writes.
@@ -739,6 +740,8 @@ static void h_ppmUpdate(void *mgr, int a2, float dt)
     if (InterlockedExchange(&g_vehName, 0)) vehicles_names();
     if (InterlockedExchange(&g_groundProbe, 0)) ground_probe();
     if (InterlockedExchange(&g_perfDump, 0)) perf_dump();
+    LONG hwSlot=InterlockedExchange(&g_hotwireDump,0);
+    if (hwSlot>0) hw_dump(hwSlot-1);
     if (InterlockedExchange(&g_botsDump, 0)) { brain_dump(); damage_dump(); drive_dump(); }
     if (InterlockedExchange(&g_combatDump, 0)) combat_dump();
     if (InterlockedExchange(&g_iniReload, 0)) settings_load();
@@ -1029,6 +1032,11 @@ __declspec(dllexport) void thugbot_command(char *line)
     else if (!strncmp(line, "vaulttp ", 8)) { g_vaultTeleport = atoi(line + 8); H->log("vault placing %s", g_vaultTeleport ? "on" : "off"); }
     else if (!strncmp(line, "heliflip ", 9)) { g_heliFlip = atoi(line + 9); H->log("heli: sign correction %s", g_heliFlip ? "on" : "off"); }
     else if (!strncmp(line, "heli ", 5)) { g_heliMode = atoi(line + 5); H->log("heli: mode %d (0 get out, 1 control probe, 2 fly)", g_heliMode); }
+    else if (!strncmp(line, "hotwirestats ", 13)) {
+        char *end;
+        long slot=strtol(line+13,&end,10);
+        if (end!=line+13 && slot>=0 && slot<MAX_BOTS) InterlockedExchange(&g_hotwireDump,slot+1);
+    }
     else if (!strncmp(line, "drivetest", 9)) {
         const char *a = line[9] == ' ' ? line + 10 : "";
         if (*a == 's') drivetest_start(0, (float)atof(a + 1)); else drivetest_start(*a ? (float)atof(a) : 0.0f, 0);

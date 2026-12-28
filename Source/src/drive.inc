@@ -47,9 +47,11 @@ static int solid_wall(const float *c0, float dx, float dz, float from, float to,
     return n == 2;
 }
 #include "drive_control.inc"
+#include "hotwire_control.inc"
 
 #include "car_orders.inc"
 typedef struct Drive {
+    HotDrive hot;
     CarOrders orders;
     DriveBlock blocks[NAV_VEHICLE_AVOIDS];
     ULONGLONG steerAt, previewAt;
@@ -1277,7 +1279,9 @@ static int preview_clear(Drive *d, const float *vp, const float *next, DriveShap
 
 #include "drive_speed.inc"
 #include "car_tactics.inc"
-static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
+#include "hotwire_road.inc"
+#include "hotwire_runtime.inc"
+static int vehicle_controls(int i, Bot *b, void *v, int seat, int team)
 {
     ULONGLONG t = now_ms();
     Drive *d = &g_drv[i];
@@ -1294,6 +1298,15 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         else if (b->lastPos[0] || b->lastPos[2]) vehicle_xf_locate(v, b->lastPos);   // (soldier reads 0 0 0 on some seats: where the bot last stood)
         else { static const float nowhere[3] = { 1e6f, 0, 1e6f }; vehicle_xf_locate(v, nowhere); }   // (no idea: every matrix is a candidate)
     }
+    int cruising=jobs_mode()==MJ_HOT && strstr(vehicle_name(v),"_HW")!=NULL;
+    HotDrive *hot=&d->hot;
+    if (seat || !cruising) hot->generation=0;
+    else if (!hot->generation) {
+        memset(hot,0,sizeof *hot);
+        hot->generation=++hotGeneration; hot->queuedFor=-1;
+        hot->brake=hw_brake_default(drive_shape(vehicle_name(v)));
+    }
+    hot->hold=0; hot->active=cruising && !seat && g_hotwireDriving;
     d->lastSteer = b->turn; d->lastFwd = b->fwd;
     { int sg = b->fwd > 0.3f ? 1 : b->fwd < -0.3f ? -1 : 0; if (sg != d->lastSign) { d->lastSign = sg; d->signAt = t; } }
     b->heliPilot = 0;
@@ -1322,9 +1335,21 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
             roads.advance+=dist2d(d->speedPos,b->target)-dist2d(vp,b->target);
         }
     }
-    if (seat == 0 && t - d->speedAt >= 300) { float ds = dist2d(vp, d->speedPos), dt = (t - d->speedAt) / 1000.0f; if (d->speedAt && dt < 2 && ds / dt < 80) d->speed = ds / dt; memcpy(d->speedPos, vp, 12); d->speedAt = t; }
+    if (seat == 0 && t - d->speedAt >= 300) {
+        float ds=dist2d(vp,d->speedPos), dt=(t-d->speedAt)/1000.0f;
+        if (d->speedAt && dt < 2 && ds / dt < 80) {
+            if (hot->generation) {
+                float yaw=drive_yaw(d,v,t);
+                hot->longitudinal=((vp[0]-d->speedPos[0])*sinf(yaw)+(vp[2]-d->speedPos[2])*cosf(yaw))/dt;
+                if (hot->brakeAt && hot->brakeAt<=d->speedAt && hot->longitudinal>1)
+                    hot->brake=hw_brake_update(hot->brake,d->speed,ds/dt,dt,d->lastFwd);
+            }
+            d->speed=ds/dt;
+        }
+        memcpy(d->speedPos,vp,12); d->speedAt=t;
+    }
     if (seat>0 && repair_exit(i,v,t)) { b->buttons=(t/250)%2 ? BTN_EXIT : BTN_BOARD_RELEASE; b->fwd=b->strafe=0; return 1; }
-    if (seat==0 && repair_halt(i,b,v,t)) { b->fwd=b->strafe=b->turn=0; b->buttons=0; b->why="waiting for mechanic"; d->progressAt=t; memcpy(d->progressPos,vp,12); return 1; }
+    if (seat==0 && repair_halt(i,b,v,t)) { b->fwd=b->strafe=b->turn=0; b->buttons=0; hot->hold=HW_REPAIR; b->why="waiting for mechanic"; d->progressAt=t; memcpy(d->progressPos,vp,12); return 1; }
     // A crew that spawned seated never ran the on-foot vehicle selector.
     if(!seat && bank_mode()==3 && b->jobCar!=v && (bankState.nDoors || bankState.nTables)){
         unsigned pick=(unsigned)i/2;
@@ -1339,8 +1364,9 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         if (dist2d(b->target,d->orders.goal)<.1f) memcpy(b->target,d->orders.original,12);
         d->orders.changed=0;
     }
-    int cruising=jobs_mode()==MJ_HOT && strstr(vehicle_name(v),"_HW")!=NULL;
-    if(cruising){
+    if (cruising && g_hotwireDriving) {
+        b->targetFlag=-1; b->why=seat?"riding":"driving marked car";
+    } else if(cruising){
         // Re-plan before reaching the end of a leg. Stay on this road component.
         b->targetFlag=-1;b->why="cruising in marked car";
         if(!d->cruiseAt || t>=d->cruiseAt || dist2d(vp,b->target)<52 ||
@@ -1384,12 +1410,12 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
     if (seat == 0) {   // (2026-11-16) Need a ride (help_ride_call): drive to the player, stop close by and wait - no flag arrival meanwhile
         float rp[3];
         if (ride_target(i, v, rp)) {
-            pickup = 1; d->finalRun = 0;
+            pickup = 1; d->finalRun = 0; hot->active=0;
             if (dist2d(b->target, rp) > 15) b->npts = 0;
             memcpy(b->target, rp, 12);
             if (dist2d(vp, rp) < 12) {
                 if (!g_ride[i].nearAt) { g_ride[i].nearAt = t; H->log("help: %s is at %s with the %s - waiting", (char *)b->player + OFF_PLAYER_NAME, (char *)g_ride[i].by + OFF_PLAYER_NAME, vehicle_name(v)); }
-                b->fwd = 0; b->turn = 0; b->why = "waiting to pick up a player";
+                b->fwd = 0; b->turn = 0; hot->hold=HW_PICKUP; b->why = "waiting to pick up a player";
                 d->progressAt = t; memcpy(d->progressPos, vp, 12);
                 return 1;
             }
@@ -1398,7 +1424,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
     if (!seat && !d->exitFrom)
         car_tactics(i,b,d,v,vp,team,t,pickup || cruising || b->jobCar==v);
     float toTarget = dist2d(vp, b->target);
-    if(!seat && b->jobCar==v && !pickup && (toTarget<40 ||
+    if(!seat && !hot->active && b->jobCar==v && !pickup && (toTarget<40 ||
        (d->onNet && b->npts && b->wp>=b->npts && dist2d(vp,b->path+3*(b->npts-1))<10))){
         if(!d->exitFrom){
             H->log("drive: %s finishes objective ride %.0f m away", (char*)b->player+OFF_PLAYER_NAME,toTarget);
@@ -1449,14 +1475,15 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
     if (t - d->startAt < 10000 && t>=orders->evadeUntil && orders->hp>.35f) {
         int coming = 0;
         for (int o = 0; o < H->botCount; o++) if (o != i && !g_bot[o].inVehicle && g_bot[o].boardHeli == v && t - g_bot[o].boardHeliAt < 2000) coming++;
-        if (coming) { d->progressAt = t; memcpy(d->progressPos, vp, 12); return 1; }
+        if (coming) { hot->hold=HW_PICKUP; d->progressAt = t; memcpy(d->progressPos, vp, 12); return 1; }
         if (car_wait(squad_coming(i,v,vp,t),veh_seat_guess(vehicle_name(v))-veh_occupants(v),
-                    orders->hp,t<orders->evadeUntil,t-d->startAt)) { b->why = "waiting for its squad"; d->progressAt = t; memcpy(d->progressPos, vp, 12); return 1; }   // (squad_board_call: up to 8 s)
+                    orders->hp,t<orders->evadeUntil,t-d->startAt)) { hot->hold=HW_PICKUP; b->why = "waiting for its squad"; d->progressAt = t; memcpy(d->progressPos, vp, 12); return 1; }   // (squad_board_call: up to 8 s)
     }
     DriveShape car = drive_shape(vehicle_name(v));
+    if (hot->active && hw_recover(i,b,d,v,vp,car,t)) return 1;
     // Back out before waiting for a replacement route. The path may already be empty.
     if (reverse_tick(b,d,v,vp,t,car)) return 1;
-    if (!pickup && drive_journey(i, b, d, v, vp, t)) return 1;
+    if (!hot->active && !pickup && drive_journey(i, b, d, v, vp, t)) return 1;
     if (pickup) d->journey.count = 0;
     if (drive_leave_slot(b, d, v, vp, t)) return 1;
     if (!orders->order && !pickup && !d->finalRun && b->targetFlag >= 0 && toTarget < 150 && (b->wp >= b->npts) && d->roadGoal[0] != 0 && dist2d(vp, d->roadGoal) < 8) { d->finalRun = 1; d->finalAt = t; d->finalChkAt = 0; }
@@ -1503,6 +1530,10 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         return 1;
     }
     d->noMaskSince = 0;
+    if (hot->active && !hw_roll(i,b,d,v,vp,car,mask,t)) {
+        b->why="looking for a safe departure"; b->fwd=d->speed>2.5f?-1.f:0;
+        return 1;
+    }
     int netKeep = g_strictRoutes && d->onNet && b->npts && b->wp < b->npts;   // (on a route: it is driven to its end)
     int roadKeep = b->npts && b->wp < b->npts && dist2d(d->planGoal, b->target) < 40 && t < b->planAt + 60000;   // (same flag: the route it has, not a new one every 6 s)
     if ((!b->npts || b->wp >= b->npts || (t > b->planAt + 6000 && !roadKeep && (!netKeep || dist2d(d->netGoal, b->target) > 40))) && t > b->planAt + 1000) {
@@ -1555,6 +1586,14 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
             memcpy(d->netGoal,b->target,12);
             memcpy(d->roadGoal,alternate+3*(n-1),12);
         }
+        if (hot->active && n) {
+            n=hw_prefix(vp,drive_yaw(d,v,t),car,b->path,n);
+            if (n) {
+                memcpy(b->target,b->path+3*(n-1),12);
+                memcpy(d->roadGoal,b->target,12);
+                d->cruiseAt=0;
+            }
+        }
         if (netKeep && !vn) b->planAt = t;
         nav_set_path_owner(-1); nav_set_path_mask(NULL); nav_set_vehicle_avoid(NULL,0); nav_set_vehicle_width(1.5f);
         if (!n && !deferred) {
@@ -1580,7 +1619,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         d->roadGoal[0] = 0; b->planAt = t;
         if (drive_leave_slot(b, d, v, vp, t)) return 1;
     }
-    if (!b->npts && d->noRouteSince && t - d->noRouteSince > 3000) {
+    if (!hot->active && !b->npts && d->noRouteSince && t - d->noRouteSince > 3000) {
         if (orders->order) {
             if (orders->order==CAR_INTERCEPT) orders->chaseAfter=t+12000;
             car_change(i,b,d,CAR_ROUTE,0); orders->scanAt=t+8000;
@@ -1654,6 +1693,10 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         if (d->freeC < 4.0f + d->speed * d->speed / 12.0f) b->fwd = d->speed > 2.0f ? -1.0f : 0;   // (a wall within stopping distance: brake)
         else b->fwd = 0;
         return 1;
+    }
+    if (hot->active && b->wp>=b->npts) {
+        b->wp=b->npts=0; b->planAt=hot->nextPlan=0;
+        b->fwd=d->speed>3?-1.f:0; return 1;
     }
     // Queue processing can reroute the driver. Choose the aim point afterwards.
     if (t>=d->queueAt) { d->queueAt=t+150; route_queue(i,b,d,v,vp,t); }
@@ -1736,7 +1779,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
     }
     // Check progress even if a passing lane has been blocked for several
     // seconds. A normal queue refreshes progressAt while it waits.
-    if (t - d->progressAt > 3000 && t - d->startAt > 2500) {
+    if (!hot->active && t - d->progressAt > 3000 && t - d->startAt > 2500) {
         float yawNow = veh_yaw(v);
         if (moved < 0.01f && fabsf(wrap_pi(yawNow - d->stuckYaw)) < 1e-4f && !d->xfRejected) {   // not one bit of movement: wrong matrix?
             d->xfRejected = 1; vehicle_xf_reject(v); d->progressAt = t; return 1;
@@ -1800,7 +1843,8 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         }
     }
     float dt = d->steerAt ? (t-d->steerAt)*.001f : 0;
-    b->turn = drive_steer(err,d->prevErr,d->lastSteer,d->speed,dt);
+    b->turn = hot->active ? hw_steer(car,err,dist2d(vp,aim),d->speed,d->lastSteer,dt)
+                          : drive_steer(err,d->prevErr,d->lastSteer,d->speed,dt);
     d->steerAt=t; d->prevErr=err;
     {   // does +turn really lower the heading? Counted while under way, logged every 50 samples.
         static unsigned stLow, stHigh, stLines; float yn = drive_yaw(d, v, t);
@@ -1814,13 +1858,20 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         }
     }
     b->fwd = 1.0f;   // full throttle: partial throttle (0.6 - 0.75) left most cars standing still (only "drivetest" at 1.0 moved them)
-    if (d->motionAt && b->npts && b->wp < b->npts) {   // a top speed, less before a bend, behind someone, off the line (held by coasting and brake taps: partial throttle does nothing)
+    if ((d->motionAt || hot->active) && b->npts && b->wp < b->npts) {   // a top speed, less before a bend, behind someone, off the line (held by coasting and brake taps: partial throttle does nothing)
         const char *vn2 = vehicle_name(v);
         float vmax = strstr(vn2, "MOTORCYCLE") ? 20.0f : 16.0f;
         float bend, bendAt;
         float vwant = drive_bend_limit(vp, b->path + 3*b->wp, b->npts - b->wp,
                                        d->speed, vmax, &bend, &bendAt);
         if (bend > 1.0f && t >= d->junctionLogAt) { d->junctionLogAt = t + 4000; static unsigned jl; if (jl++ < 200) H->log("junction: %s - a %.0f degree turn %.0f m ahead at %.1f m/s, slowing to %.0f", (char *)b->player + OFF_PLAYER_NAME, bend * 57.3f, bendAt, d->speed, vwant); }
+        if (hot->active) {
+            vwant=fminf(vwant,hw_corner_limit(car,err,dist2d(vp,aim)));
+            float remaining=0;
+            for (int k=b->wp;k<b->npts && remaining<90;k++)
+                remaining+=dist2d(k==b->wp?vp:b->path+3*(k-1),b->path+3*k);
+            vwant=fminf(vwant,hw_safe_speed(remaining,hot->brake));
+        }
         if (fabsf(err) > 1.0f) vwant = fminf(vwant, 6.0f);
         int following = d->queueGap <= DRIVE_QUEUE_REACH;
         float followLimit = following ? drive_follow_limit(d->queueGap, d->speed, d->queueLead) : vmax;
@@ -1832,7 +1883,8 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         if (strictNet && d->cross > 3) vwant = fminf(vwant, d->cross > 8 ? 7.0f : 11.0f);
         if (d->footAhead > 0 && d->footAhead < 10) vwant = fminf(vwant, 5.0f);
         if (d->freeC < 13.5f) vwant = fminf(vwant, d->freeC < 6 ? fmaxf(3.0f, d->freeC * 0.8f) : 8.0f);
-        if (following && d->speed > followLimit + 2.f && d->speed > 2.5f) b->fwd = -1.f;
+        if (hot->active && d->speed>vwant+1 && d->speed>2.5f) b->fwd=-1.f;
+        else if (following && d->speed > followLimit + 2.f && d->speed > 2.5f) b->fwd = -1.f;
         else if (d->speed > vwant + (bend > 1.0f || following ? 0.9f : 3.0f)) b->fwd = (t / 200) % 2 && d->speed > 2.5f ? -0.6f : 0;
         else if (d->speed > vwant) b->fwd = 0;
     }
@@ -1882,7 +1934,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
             if (pl == b->player) continue;
             int seat2 = -1; void *v2 = player_vehicle(pl, &seat2);
             const float *q = NULL;
-            if (v2) { if (v2 == v || seat2 != 0) continue; q = veh_pos(v2); }
+            if (v2) { if ((hot->active && g_vehQueue && !d->exitFrom && t>=d->reverseUntil) || v2 == v || seat2 != 0) continue; q = veh_pos(v2); }
             else { void *s2 = bot_soldier(pl); if (s2) q = soldier_pos(s2); }
             if (!q || fabsf(q[1] - vp[1]) > 4) continue;
             float dd = dist2d(vp, q);
@@ -2025,8 +2077,10 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
         float sp2 = sqrtf(w[0] * w[0] + w[1] * w[1]), dd = dist2d(vp, q);
         int mutual = ob >= 0 && g_drv[ob].veh == v2 && g_bot[ob].npts && g_bot[ob].wp < g_bot[ob].npts && route_gap(&g_bot[ob], q, vp, side, DRIVE_QUEUE_REACH) >= 0;
         int comingAtMe = dd > 0.5f && sp2 > 1.0f && w[0] * (vp[0] - q[0]) / dd + w[1] * (vp[2] - q[2]) / dd > 0.7f * sp2;
+        if (d->hot.active && sp2>1.5f &&
+            fabsf(cosf(hw_bearing(vp,q)-atan2f(w[0],w[1])))<.75f) continue;
         if (comingAtMe || (mutual && i < ob)) {
-            if (g < 24) d->laneUntil = t + 1500;
+            if (!d->hot.active && g < 24) d->laneUntil = t + 1500;
             continue;
         }
         if (g < gap) {
@@ -2041,8 +2095,8 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
         float g = route_gap(b, vp, kv->pos, side-.6f, DRIVE_QUEUE_REACH);
         if (g >= 0 && g < gap) { gap = g; block=kv->pos; waitingFor=-1; blockSpeed = 0; parked = 1; d->queueLead = 0; }
     }
-    // Yield before converging paths reach the same lane, including garage exits.
-    for(int j=0;j<H->botCount;j++){
+    // Marked drivers use the time-aligned footprint sweep for crossings.
+    for(int j=0;!d->hot.active && j<H->botCount;j++){
         Bot *other=g_bot+j;Drive *lead=g_drv+j;int otherSeat=-1;
         if(j==i || !other->alive || !other->inVehicle || !other->player || other->player!=H->bots[j] ||
            !lead->veh || lead->veh==v || player_vehicle(other->player,&otherSeat)!=lead->veh ||
@@ -2080,6 +2134,7 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
             break;
         }
     }
+    d->hot.queuedFor=waitingFor;
     d->queueGap=gap;
     if (gap >= (wasQueueing ? 13.f : 11.5f)) { d->queueSince = d->blockStillSince = 0; return; }
     if (blockSpeed > 1.5f) d->blockStillSince = 0; else if (!d->blockStillSince) d->blockStillSince = t;
@@ -2088,7 +2143,7 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
     if (cycle || (d->blockStillSince && t - d->blockStillSince > (parked ? 5000u : 20000u))) {
         roadWait[i]=-1;
         if (block) { roads.jams++; road_report(block,ROAD_TRAFFIC,i,t); }
-        if(block && d->onNet && drawn_bypass(b,vp,block,drive_yaw(d,v,t),drive_shape(vehicle_name(v)).halfWidth)){
+        if(block && !d->hot.active && d->onNet && drawn_bypass(b,vp,block,drive_yaw(d,v,t),drive_shape(vehicle_name(v)).halfWidth)){
             d->queueSince=d->blockStillSince=0;d->queueGap=99;d->passUntil=t+450;
             d->previewAt=d->laneUntil=d->watchAt=0;
             b->why="taking side street";return;
@@ -2104,6 +2159,23 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
     d->queueing = 1; if (!d->queueSince) d->queueSince = t;
     d->progressAt = t; memcpy(d->progressPos, vp, 12);
     if (!wasQueueing) { static unsigned ql; if (ql++ < 60) H->log("queue: %s in a %s waits its turn at %.0f %.0f, %.0f m behind a %s vehicle", (char *)b->player + OFF_PLAYER_NAME, vehicle_name(v), vp[0], vp[2], gap, parked ? "parked" : blockSpeed > 1.5f ? "moving" : "stopped"); }
+}
+#include "hotwire_traffic.inc"
+#include "hotwire_cache.inc"
+static int vehicle_think(int i,Bot *b,void *v,int seat,int team)
+{
+    int result=vehicle_controls(i,b,v,seat,team);
+    Drive *d=g_drv+i;
+    if (!seat && d->hot.generation && d->veh==v && !g_vehicleStay && g_set.vehicles) {
+        const float *p=veh_pos(v);
+        if (p) {
+            ULONGLONG t=now_ms();
+            hw_traffic(i,b,d,v,p,t);
+            if (d->hot.hold) hw_watch(&d->hot.watch,p,0,1,t);
+            hw_record(i,b,d,v,p,t);
+        }
+    }
+    return result;
 }
 static float veh_yaw_raw_spot(void *v) { const float *m = vehicle_xf(v); return m ? atan2f(m[8], m[10]) : 0; }
 // ---- where vehicles stand when a round starts, saved for the 3D map (the tester 2026-11-05: "add the vehicles in the 3d lidar
@@ -2246,7 +2318,12 @@ static void vehicles_track(void)
     }
 }
 static void aimlearn_save(void);   // aimlearn.inc
-static void vehicles_level_reset(void) { road_reset(); aimlearn_save(); g_knownVehN = 0; g_vehScanAt = now_ms() - 75000; /* (the regular scan: 15 s after the load) */ g_vehLevelAt = now_ms(); g_vehLevelScans = 0; if (H->image) vehicle_class_note(H->image + 0x27a02e0); }
+static void vehicles_level_reset(void) {
+    memset(hotCursor,0,sizeof hotCursor);
+    memset(hotHeading,0,sizeof hotHeading);
+    memset(&hotIndex,0,sizeof hotIndex);
+    for (int i=0;i<MAX_BOTS;i++) g_drv[i].hot.generation=0;
+    road_reset(); aimlearn_save(); g_knownVehN = 0; g_vehScanAt = now_ms() - 75000; /* (the regular scan: 15 s after the load) */ g_vehLevelAt = now_ms(); g_vehLevelScans = 0; if (H->image) vehicle_class_note(H->image + 0x27a02e0); }
 
 // A bot on foot going to a flag over 120 m away: an empty known vehicle within 50 m (nobody else walking to it).
 // Returns its index (and claims it), or -1.
