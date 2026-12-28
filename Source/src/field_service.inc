@@ -2,6 +2,7 @@ typedef struct ServiceTrip {
     void *helper,*patient,*body,*vehicle;
     ULONGLONG until,check;
     int kind,used;
+    ULONGLONG riskAt;
 } ServiceTrip;
 static ServiceTrip service[MAX_BOTS];
 typedef struct ReviveFollowup {
@@ -237,6 +238,12 @@ static int field_service(int i,Bot *b,void *soldier,const float *pos,int team,UL
             if(!kind)continue;
             const float *q=fallen?fallen->pos:soldier_pos(body);float d=dist2d(pos,q),cost=d+(kind==KIT_REVIVE?0:32);
             if(d>18 || fabsf(pos[1]-q[1])>1.8f || cost>=best)continue;
+            if (kind==KIT_REVIVE) {
+                int exposure=revive_risk(i,team,q,t);
+                if (exposure==2) continue;
+                cost+=exposure*19;
+                if (cost>=best) continue;
+            }
             if(b->enemy && (kind!=KIT_REVIVE || d>.85f || fabsf(pos[1]-q[1])>.65f))continue;
             int claimed=0;
             for(int k=0;k<H->botCount;k++)if(k!=i && service[k].until>t && service[k].patient==pl)claimed=1;
@@ -254,6 +261,15 @@ static int field_service(int i,Bot *b,void *soldier,const float *pos,int team,UL
         radio_line(b,reply);
     }
     const float *q=s->vehicle?veh_pos(s->vehicle):lost?lost->pos:soldier_pos(s->body);
+    if (q && s->kind==KIT_REVIVE && (!s->used || !gear->fired) && t>=s->riskAt) {
+        s->riskAt=t+240;
+        if (revive_risk(i,team,q,t)==2) {
+            if (s->used && gear->kind==GS_GADGET && gear->support==KIT_REVIVE) gear->cancelled=1;
+            s->until=0; s->check=t+900;
+            b->why="revive site under fire";
+            return 0;
+        }
+    }
     if (!q || dist2d(q,pos)>22 || fabsf(q[1]-pos[1])>2.6f || (b->enemy && !s->used && (s->kind!=KIT_REVIVE || dist2d(q,pos)>.85f))) {
         if (s->used==1 && gear->kind==GS_GADGET && gear->support==s->kind) gear->cancelled=1;
         s->until=0;return 0;

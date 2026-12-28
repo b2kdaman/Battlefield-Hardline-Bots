@@ -390,6 +390,10 @@ enum { CS_IDLE, CS_FIGHT, CS_COVER_RUN, CS_COVER_HOLD, CS_CHASE };
 static const char *kCsNames[] = { "idle", "fight", "to cover", "in cover", "chasing" };
 typedef struct Fight {
     unsigned supplyBursts;
+    float anchor[3], flank[3];
+    int partner;
+    ULONGLONG anchorAt, flankUntil, supportUntil, boundAt, stepAt;
+    ULONGLONG relocateUntil, firedPeek, grenadeCheck, launcherCheck;
     ULONGLONG lowCoverAt; int lowCover;   // a low wall toward the enemy (duck behind it)
     void *soldier;
     int state;
@@ -417,6 +421,8 @@ static const int kUnlockActs[] = { 9, 10, 2, 8, 13 };   // switch weapon, switch
 
 static void fight_set(int i, Fight *f, int state)
 {
+    if (state!=CS_FIGHT) f->flankUntil=f->supportUntil=0;
+    if (state!=CS_COVER_HOLD) f->firedPeek=f->peekEnd=0;
     if (f->state != state) { f->state = state; f->stateAt = now_ms(); }
     (void)i;
 }
@@ -444,20 +450,32 @@ static int sees(const float *eye, const float *tp)
     return clear_line(eye, chest) ? 1 : clear_line(eye, head) ? 2 : 0;
 }
 
-// The enemy this bot fights now: the current one while it stays in sight; else the nearest visible one in the field of
-// view (any direction within 8 m, or while just hurt). Rays are spread: each bot looks every 120 ms.
+#include "infantry_tactics.inc"
+
+// Refresh the current line of sight between wider, staggered searches.
+
 static void *pick_enemy(int i, Fight *f, void *soldier, int team, float *distOut)
 {
     const float *p = soldier_pos(soldier);
     float eye[3] = { p[0], p[1] + 1.6f, p[2] }, yaw = soldier_yaw(soldier);
     ULONGLONG t = now_ms();
     int alert = t - f->hurtAt < 2500 || t < f->alertUntil;
-    if (t < f->lookAt) {   // between looks: keep the current target while it is alive
-        if (f->target && player_alive_enemy(f->target, team)) { *distOut = dist2d(p, soldier_pos(bot_soldier(f->target))); return f->visible ? f->target : NULL; }
-        return NULL;
+    if (f->target && (!player_present(f->target) || !player_alive_enemy(f->target,team))) {
+        f->target=NULL; f->visible=0; f->lookAt=0;
+        f->supportUntil=f->flankUntil=0;
+    }
+    if (t < f->lookAt) {
+        // Never aim at the live transform of a target behind a new obstruction.
+        if (!f->visible || !f->target) return NULL;
+        const float *pos=soldier_pos(bot_soldier(f->target));
+        int part=sees(eye,pos);
+        remember_contact(f,f->target,pos,part,t);
+        if (!part) return NULL;
+        *distOut=dist2d(p,pos);
+        return f->target;
     }
     f->lookAt = t + (H->botCount > 40 ? 180 : 120) + (i % 4) * 10;   // (60 bots: looks a little less often - the server was 85% busy)
-    void *best = NULL; float bestD = 0;
+    void *best = NULL; float bestD = 0; int bestPart=0;
     // Keep the strongest contacts first. In a crowd, rotate the last two checks
     // so the same blocked sightlines cannot consume every look.
     struct { void *pl; float score, d; } c[64];
@@ -484,15 +502,10 @@ static void *pick_enemy(int i, Fight *f, void *soldier, int team, float *distOut
         g_seenInRange++;
         int part = sees(eye, soldier_pos(bot_soldier(c[chosen].pl)));
         if (!part) { g_seenBlocked++; continue; }
-        best = c[chosen].pl; bestD = c[chosen].d; f->aimH = part == 2 ? 1.5f : 1.15f;
+        best = c[chosen].pl; bestD = c[chosen].d; bestPart=part;
         break;
     }
-    f->visible = best != NULL;
-    if (best) {
-        if (best != f->target) { f->target = best; f->firstSeenAt = t; }
-        f->seenAt = t;
-        memcpy(f->threat, soldier_pos(bot_soldier(best)), 12);
-    }
+    remember_contact(f,best,best?soldier_pos(bot_soldier(best)):NULL,bestPart,t);
     *distOut = bestD;
     return best;
 }
@@ -575,8 +588,8 @@ static void raydiff(void)
 // ---------------------------------------------------------------- cover (AltBotMod V34 find_cover)
 static int find_cover(int i, void *soldier, const float *threatEye, float *out)
 {
-    (void)i;
     if (!g_nav || g_navBuilding) return 0;
+    int relocating=now_ms()<g_fight[i].relocateUntil;
     const float *me = soldier_pos(soldier);
     float myD = dist2d(me, threatEye), best = 1e9f;
     int found = 0;
@@ -587,12 +600,16 @@ static int find_cover(int i, void *soldier, const float *threatEye, float *out)
             if (!r) memcpy(pt, me, 12);
             else if (!nav_snap(g_nav, me[0] + sinf(ang) * radii[r], me[1], me[2] + cosf(ang) * radii[r], pt)) continue;
             if (fabsf(pt[1] - me[1]) > 1.35f) continue;
+            if (relocating && dist2d(pt,me)<3) continue;
             float td = dist2d(pt, threatEye);
             if (td < 10 || (r && td < myD - 2)) continue;   // not towards the threat
             float hit[3], chest[3] = { pt[0], pt[1] + 1.0f, pt[2] }, low[3] = { pt[0], pt[1] + 0.6f, pt[2] };
             // Covered (crouched): the threat's ray to our crouched chest stops within 2.5 m in front of the spot.
             if (!ray_cast(threatEye, chest, hit, NULL) || dist2d(hit, pt) > 2.5f || !ray_cast(threatEye, low, NULL, NULL)) continue;
             float score = radii[r] + (myD - td) * 0.3f;
+            // Prefer cover that lets a standing soldier return fire.
+            float head[]={pt[0],pt[1]+1.6f,pt[2]};
+            if (g_set.peek && clear_line(head,threatEye)) score-=3;
             if (r && !nav_direct_route(g_nav, ray_cast, me, pt)) continue;   // not a straight walk: a little dearer
             if (score < best) { best = score; memcpy(out, pt, 12); found = 1; }
         }
@@ -641,7 +658,7 @@ static int go_cover(int i, Fight *f, void *soldier, const char *why)
 static int combat_target(int i, Bot *b)
 {
     Fight *f = &g_fight[i];
-    if (!g_set.combat || f->soldier != bot_soldier(b->player)) return 0;
+    if (!g_set.combat || b->inVehicle || f->soldier != bot_soldier(b->player)) return 0;
     if (f->state != CS_COVER_RUN && f->state != CS_COVER_HOLD && f->state != CS_CHASE) return 0;
     if (dist2d(b->target, f->goal) > 1 || b->targetFlag != -2) b->npts = 0;
     memcpy(b->target, f->goal, 12);
@@ -730,7 +747,7 @@ static void fire_control(Bot *b, Fight *f, float d, float yawErr, float pitchErr
         return;
     }
     f->burstEnd = 0;
-    f->pauseEnd = t + P->pauseMs + (d > 60 ? 150 : 0);
+    f->pauseEnd = t + (t<f->supportUntil ? P->pauseMs*2/3 : P->pauseMs) + (d > 60 ? 150 : 0);
 }
 
 static void close_moves(int i, Bot *b, Fight *f, float d, const float *p, const float *q)
@@ -754,41 +771,7 @@ static void close_moves(int i, Bot *b, Fight *f, float d, const float *p, const 
 
 // Replaces brain.inc's engage(): runs after steering every frame for a live bot. Sets b->enemy while fighting.
 // ---------------------------------------------------------------- grenades
-// A bot throws a grenade (pseudo-player action 12, ThrowGrenade) at an enemy 12 - 35 m away who just ducked out of
-// sight, or at two or more enemies bunched within 6 m of each other. Faces the spot first; one every 25 s per bot (the
-// loadout decides whether it has any - nothing happens when it doesn't).
-#define PP_ACT_GRENADE 12
-static ULONGLONG g_nadeNext[MAX_BOTS], g_nadeUntil[MAX_BOTS];
-static float g_nadeAt[MAX_BOTS][3];
-static unsigned g_nades;
-static int grenade_tick(int i, Bot *b, void *soldier)
-{
-    ULONGLONG t = now_ms();
-    if (t >= g_nadeUntil[i]) return 0;
-    const float *p = soldier_pos(soldier);
-    b->turn = turn_input(soldier_yaw(soldier), atan2f(g_nadeAt[i][0] - p[0], g_nadeAt[i][2] - p[2]), 3.0f);
-    b->fwd = b->strafe = 0;
-    if (g_nadeUntil[i] - t < 450) b->action = PP_ACT_GRENADE;   // after turning to face it
-    return 1;
-}
-static void grenade_consider(int i, Bot *b, Fight *f, void *soldier, int team, int visible)
-{
-    ULONGLONG t = now_ms();
-    if (t < g_nadeNext[i] || !f->target || !player_alive_enemy(f->target, team)) return;
-    const float *p = soldier_pos(soldier), *q = visible ? soldier_pos(bot_soldier(f->target)) : f->threat;
-    float d = dist2d(p, q);
-    if (d < 12 || d > 35 || fabsf(q[1] - p[1]) > 6) return;
-    int bunch = 0;
-    for (int j = 0; j < g_playerCount; j++)
-        if (player_alive_enemy(g_players[j], team) && dist2d(soldier_pos(bot_soldier(g_players[j])), q) < 6) bunch++;
-    int ducked = !visible && t - f->seenAt < 3000;
-    if (!ducked && bunch < 2) return;
-    g_nadeNext[i] = t + 25000 + (i * 977) % 5000;
-    g_nadeUntil[i] = t + 1100;
-    memcpy(g_nadeAt[i], q, 12);
-    if (g_nades++ < 30) H->log("grenade: %s throws at %.0f m (%s)", (char *)b->player + OFF_PLAYER_NAME, d, ducked ? "it ducked into cover" : "enemies bunched up");
-    (void)b;
-}
+#include "infantry_grenades.inc"
 
 // ---------------------------------------------------------------- launchers and gadgets
 // the tester: "use all kinds of equipment including launchers" / "if enemies are behind breakable walls, why not use a grenade
@@ -864,7 +847,8 @@ static int gear_tick(int i, Bot *b, void *soldier)
     float el = view_elevation(soldier);
     if (isfinite(el)) b->pitch = fmaxf(-1, fminf(1, g_pvUp * (wantEl - el) * 3.0f));
     ULONGLONG primaryAt = g->at + 2600;
-    if (g->kind == GS_LAUNCHER && e >= 1300 && e < 1600) b->buttons |= BTN_FIRE;
+    if (g->kind==GS_LAUNCHER && e>=1300 && e<1600 &&
+        !allies_near(FIELD(b->player,OFF_PLAYER_TEAM,int),g->to)) b->buttons|=BTN_FIRE;
     if (g->kind == GS_GADGET) {
         int tool = g->support == KIT_REPAIR;
         int aligned = fabsf(wrap_pi(want - yaw)) < 0.50f && (!isfinite(el) || fabsf(wantEl - el) < 0.35f);
@@ -922,8 +906,10 @@ static void launcher_consider(int i, Bot *b, Fight *f, void *soldier, int team, 
 {
     GearUse *g = &g_gear[i];
     ULONGLONG t = now_ms();
-    if (g->kind != GS_NONE || t < g->next || !f->target || !player_alive_enemy(f->target, team)) return;
-    const float *p = soldier_pos(soldier), *q = visible ? soldier_pos(bot_soldier(f->target)) : f->threat;
+    if (g->kind!=GS_NONE || t<g->next || t<g_nadeUntil[i] || t<f->supportUntil ||
+        !fresh_contact(f,t) || (visible && t<f->launcherCheck)) return;
+    f->launcherCheck=t+600;
+    const float *p = soldier_pos(soldier), *q = f->threat;
     float d = dist2d(p, q);
     if (d < 10 || d > 70 || fabsf(q[1] - p[1]) > 10) return;
     const char *why = NULL;
@@ -931,13 +917,8 @@ static void launcher_consider(int i, Bot *b, Fight *f, void *soldier, int team, 
         float eye[3] = { p[0], p[1] + 1.6f, p[2] }, chest[3] = { q[0], q[1] + 1.2f, q[2] }, hit[3];
         if (ray_cast(eye, chest, hit, NULL) && dist2d(hit, chest) < 4.0f) why = "behind a wall";
     }
-    if (!why && d >= 20) {
-        int bunch = 0;
-        for (int j = 0; j < g_playerCount; j++)
-            if (player_alive_enemy(g_players[j], team) && dist2d(soldier_pos(bot_soldier(g_players[j])), q) < 6) bunch++;
-        if (bunch >= 2) why = "enemies bunched up";
-    }
-    if (!why) return;
+    if (!why && visible && d>=20 && seen_cluster(team,p,q)) why="enemies bunched up";
+    if (!why || allies_near(team,q)) return;
     // (mp_hills 2026-10-26: 9 of 18 standing bots were standing for a launcher shot - each stops 3 s. One launch every
     // 60 - 80 s per bot, and at most one a second over all bots.)
     static ULONGLONG lastAny;
@@ -1075,6 +1056,8 @@ static void supply_consider(int i, Bot *b, void *soldier, int team)
     }
 }
 
+#include "infantry_cover.inc"
+
 static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
 {
     if (!g_set.combat) { if (!gear_tick(i, b, soldier)) engage(i, b, soldier, team); return; }
@@ -1106,7 +1089,7 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
     switch (f->state) {
     case CS_COVER_RUN:
         b->buttons &= ~BTN_FIRE;
-        if (dist2d(p, f->goal) < 1.3f && fabsf(p[1]-f->goal[1])<.9f) { fight_set(i, f, CS_COVER_HOLD); f->peekNext = t + (ULONGLONG)(P->coverHold * 1000); break; }
+        if (enter_cover(i,b,f,p,t)) return;
         if (t - f->stateAt > 9000) { fight_set(i, f, CS_IDLE); b->npts = 0; break; }   // could not get there
         if (es && d < 10) { fight_set(i, f, CS_FIGHT); break; }   // cornered: fight it out
         if (es && g_set.aggression > 0) { float ye, pe; aim_at(b, f, soldier, es, d, &ye, &pe); b->buttons &= ~BTN_FIRE; }
@@ -1123,8 +1106,9 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
             }
             fight_set(i, f, CS_FIGHT); break;
         }
+        if (after_peek(i,b,f,soldier,t)) return;
         int healed = hp < 0 || hp >= 85;
-        if ((healed && t - f->stateAt > 2500) || t - f->stateAt > 15000) {
+        if ((healed && t - f->stateAt > 2500 && t>=f->peekEnd && (!g_set.peek || g_set.aggression==0 || !fresh_contact(f,t))) || t - f->stateAt > 15000) {
             fight_set(i, f, CS_IDLE); f->coverTries = 0; b->npts = 0;
             if (g_cStats[1] < 60) H->log("cover: %s leaves cover (health %.0f)", (char *)b->player + OFF_PLAYER_NAME, hp);
             break;
@@ -1133,7 +1117,7 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
         float want = atan2f(f->threat[0] - p[0], f->threat[2] - p[2]);
         b->turn = turn_input(soldier_yaw(soldier), want, 2.5f);
         int peeking = t < f->peekEnd;
-        if (!peeking && g_set.peek && g_set.aggression > 0 && t >= f->peekNext && hp >= cover_below() * 0.7f) {
+        if (!peeking && g_set.peek && g_set.aggression > 0 && t >= f->peekNext && (hp<0 || hp >= cover_below() * 0.7f)) {
             f->peekEnd = t + 1400; f->peekNext = t + 1400 + (ULONGLONG)(P->coverHold * 1000); peeking = 1; g_cStats[3]++;
         }
         if (!peeking && hurt) gadget_consider(i, b, soldier);
@@ -1147,16 +1131,24 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
             else b->buttons|=BTN_CROUCH;
             return;
         }
-        if (es) { float ye, pe; aim_at(b, f, soldier, es, d, &ye, &pe); fire_control(b, f, d, ye, pe, 0); b->enemy = enemy; }
+        if (es) {
+            float ye,pe;
+            b->buttons&=~(BTN_CROUCH|BTN_SPRINT);
+            aim_at(b,f,soldier,es,d,&ye,&pe);
+            fire_control(b,f,d,ye,pe,0);
+            if (b->buttons&BTN_FIRE) f->firedPeek=t;
+            b->enemy=enemy;
+        }
         return;
     }
     case CS_CHASE:
         if (es) { fight_set(i, f, CS_FIGHT); break; }
-        if (dist2d(p, f->goal) < 2 || t - f->stateAt > 8000) { fight_set(i, f, CS_IDLE); b->npts = 0; }
+        if (dist2d(p, f->goal) < 2 || !fresh_contact(f,t)) { fight_set(i, f, CS_IDLE); b->npts = 0; }
         return;
     }
 
     if (!es) {
+        f->flankUntil=f->supportUntil=0;
         if (f->state == CS_FIGHT) grenade_consider(i, b, f, soldier, team, 0);
         if (f->state == CS_FIGHT) { launcher_consider(i, b, f, soldier, team, 0); if (g_gear[i].kind) return; }
         if (f->state == CS_FIGHT) {
@@ -1174,16 +1166,14 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
         }
         // Between fights, teammates round it: drop a kit for them.
         if (f->state == CS_IDLE && !justHit && t - f->seenAt > 4000 && g_set.supplies) supply_consider(i, b, soldier, team);
-        // Shot by someone we cannot see: turn to face whoever shot us (the damage handler tells who; else the nearest
-        // enemy), look round for 3 s with the whole field of view, and get into cover when hurt or hit again.
         if (justHit) {
-            void *who = unseen_attacker(f, p, team);
-            if (who) {
-                const float *q = soldier_pos(bot_soldier(who));
-                memcpy(f->threat, q, 12);
-                b->turn = turn_input(soldier_yaw(soldier), atan2f(q[0] - p[0], q[2] - p[2]), 3.0f);
-                f->alertUntil = t + 3000;
-                if (hurt || f->hitsTaken >= 2) go_cover(i, f, soldier, "shot from out of sight");
+            f->alertUntil=t+3000;
+            if (recall_hit(f,t)) {
+                const float *q=f->threat;
+                b->turn=turn_input(soldier_yaw(soldier),atan2f(q[0]-p[0],q[2]-p[2]),3.f);
+                if (hurt || f->hitsTaken>=2) go_cover(i,f,soldier,"last known attacker");
+            } else if (hurt) {
+                b->buttons&=~BTN_SPRINT; b->buttons|=BTN_CROUCH;
             }
         }
         return;
@@ -1211,10 +1201,15 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
     // Fighting.
     b->enemy = enemy;
     if (f->state != CS_FIGHT) { fight_set(i, f, CS_FIGHT); f->hitsTaken = 0; f->tgtHpAtHit = soldier_health(es); }
+    if (squad_bound(i,b,f,soldier,team,t)) return;
     const float *q = soldier_pos(es);
     float ye, pe;
     aim_at(b, f, soldier, es, d, &ye, &pe);
-    if (d <= P->advanceStop) close_moves(i, b, f, d, p, q);
+    if (t<f->supportUntil) {
+        b->fwd=b->strafe=0; b->buttons&=~BTN_SPRINT;
+        b->why="covering squad advance";
+    }
+    else if (d <= P->advanceStop) close_moves(i, b, f, d, p, q);
     else {
         b->fwd *= 0.9f; b->strafe *= 0.9f;   // walking the route while shooting (the tester 2026-10-26: "make them use routes while still fighting" - was 0.75)
         // Under fire at range: side-step while shooting back (a standing target is an easy one).
@@ -1253,6 +1248,7 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
         if (d > P->advanceStop) { b->fwd *= 0.85f; if (!(justHit || t - f->hurtAt < 2500)) b->strafe *= 0.85f; }   // (0.7 until 2026-10-26: with 0.75 above, bots fighting crawled along their routes at half speed)
     }
     fire_control(b, f, d, ye, pe, 0);
+    if (t<f->supportUntil && !support_lane(p,q,g_bot[f->partner].lastPos)) b->buttons&=~BTN_FIRE;
     if (ducking) b->buttons &= ~(BTN_FIRE | BTN_ZOOM);   // (down behind the cover: not shooting into it)
     grenade_consider(i, b, f, soldier, team, 1);
     launcher_consider(i, b, f, soldier, team, 1);
@@ -1272,7 +1268,8 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
                 sees(eye, soldier_pos(bot_soldier(g_players[j])))) n++;
         if (n >= 1) why = "outnumbered";
     }
-    if (why && !(g_set.aggression == 2 && d < 8)) go_cover(i, f, soldier, why);
+    if (why && !(g_set.aggression == 2 && d < 8) && go_cover(i,f,soldier,why)>0)
+        g_nadeUntil[i]=0;
 }
 
 // Soldiers only ever target soldiers on foot: anyone in a vehicle counted as nobody (player_alive_enemy). the tester 2026-11-07: "no one shoots at helicopters",
@@ -1293,7 +1290,7 @@ static void aa_tick(int i, Bot *b, void *soldier, int team)
     // soldier in a fight too when the vehicle is nearer than the soldier it is fighting.
     if (!g_set.combat || g_gear[i].kind != GS_NONE) { g_aa[i].tgt = NULL; return; }
     float fightD = 1e9f;
-    if (f->target && player_alive_enemy(f->target, team)) { void *fs = bot_soldier(f->target); if (fs) fightD = dist2d(soldier_pos(soldier), soldier_pos(fs)); }
+    if (f->visible && fresh_contact(f,t)) fightD=dist2d(soldier_pos(soldier),f->threat);
     const float *p = soldier_pos(soldier);
     float eye[3] = { p[0], p[1] + 1.6f, p[2] };
     if (!g_aa[i].tgt) {
@@ -1328,10 +1325,13 @@ static void aa_tick(int i, Bot *b, void *soldier, int team)
         { void *cv = player_vehicle(g_aa[i].tgt, NULL); if (cv && name_is_air(vehicle_name(cv))) g_aaAir++; else g_aaGround++; }
         static ULONGLONG la; if (t >= la) { la = t + 3000; void *lv = player_vehicle(g_aa[i].tgt, NULL); H->log("aa: %s shoots at a %s %.0f m away", (char *)b->player + OFF_PLAYER_NAME, lv ? vehicle_name(lv) : "vehicle", bd); }
     }
+    if (!player_present(g_aa[i].tgt)) { g_aa[i].tgt=NULL; return; }
     void *ev = player_vehicle(g_aa[i].tgt, NULL);
     const float *q = ev ? veh_pos(ev) : NULL;
     if (!q || t > g_aa[i].until) { g_aa[i].tgt = NULL; return; }
     float aim[3] = { q[0], q[1] + (name_is_air(vehicle_name(ev)) ? 0.0f : 1.0f), q[2] }, d = dist2d(eye, aim);
+    float block[3];
+    if (ray_cast(eye,aim,block,NULL) && dist2d(block,aim)>2.8f) { g_aa[i].tgt=NULL; return; }
     if (d >= fightD) { g_aa[i].tgt = NULL; return; }   // (a soldier came nearer)
     veh_lead(ev, aim, d, 600);
     if ((b->seed >> 11) % 3 == 0) {
@@ -1382,16 +1382,16 @@ static void aa_tick(int i, Bot *b, void *soldier, int team)
 static void combat_tick(int i, Bot *b, void *soldier, int team)
 {
     combat_tick_inner(i, b, soldier, team);
-    aa_tick(i, b, soldier, team);
+    ULONGLONG current=now_ms();
+    if (current>=g_nadeUntil[i] && current>=g_fight[i].flankUntil && current>=g_fight[i].supportUntil &&
+        g_fight[i].state!=CS_COVER_HOLD) aa_tick(i,b,soldier,team);
     {   // learned aim: what this soldier's shots did. All soldiers share the settings, so a trial runs over 60 s of fire added up
         static unsigned hitsSeen[MAX_BOTS]; static ULONGLONG lastAt[MAX_BOTS];
         ULONGLONG tn = now_ms(); float dtA = lastAt[i] ? (tn - lastAt[i]) / 1000.0f : 0; if (dtA > 0.2f) dtA = 0.2f; lastAt[i] = tn;
         unsigned got = g_hitsBy[i] >= hitsSeen[i] ? g_hitsBy[i] - hitsSeen[i] : 0; hitsSeen[i] = g_hitsBy[i];
         Fight *f0 = &g_fight[i];
-        if (f0->target && player_alive_enemy(f0->target, team)) {
-            void *es = bot_soldier(f0->target);
-            if (es) al_tick(al_soldier(), al_band(dist2d(soldier_pos(soldier), soldier_pos(es))), (b->buttons & BTN_FIRE) != 0, dtA, got, 60);
-        }
+        if (f0->visible && fresh_contact(f0,tn))
+            al_tick(al_soldier(),al_band(dist2d(soldier_pos(soldier),f0->threat)),(b->buttons&BTN_FIRE)!=0,dtA,got,60);
         if (tn - g_alSavedAt > 180000) aimlearn_save();
     }
     // Standing to fight, dodging or holding cover is not being stuck: keep brain.inc's progress check quiet.
@@ -1425,19 +1425,25 @@ static void combat_frame(void)
             if (f->soldier && !s) hp_on_death(i);
             memset(f, 0, sizeof *f);
             f->soldier = s;
+            g_nadeUntil[i]=g_nadeNext[i]=0;
             memset(&g_gear[i], 0, sizeof g_gear[i]);
             f->hpPrev = -1;
             if (s && wasDead[i]) hp_on_spawn(s);   // only a real (re)spawn is at full health
         }
         wasDead[i] = s == NULL;
         if (s) hp_sample(i, s);
-        if (s && !soldier_up(s)) { f->state = CS_IDLE; f->target = NULL; }   // down: nothing to fight with
+        if (s && !soldier_up(s)) {
+            f->state=CS_IDLE; f->target=NULL; f->visible=0;
+            f->flankUntil=f->supportUntil=g_nadeUntil[i]=0;
+        }   // down: nothing to fight with
     }
 }
 
 static void combat_level_reset(void)
 {
     memset(g_fight, 0, sizeof g_fight);
+    memset(g_nadeUntil,0,sizeof g_nadeUntil);
+    memset(g_aa,0,sizeof g_aa);
     memset(g_gear, 0, sizeof g_gear);
     memset(g_supplyDropsNear, 0, sizeof g_supplyDropsNear);
     g_pc.phase = 0; g_pc.bot = -1;

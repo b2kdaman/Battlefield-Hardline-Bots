@@ -121,37 +121,31 @@ static void test_squads(void)
 
 typedef struct {
     ULONGLONG hurtAt, hitGroupAt, damageAt, lookAt, coverNext;
-    void *hitBy;
+    void *hitBy,*target;
+    ULONGLONG seenAt;
     int hitsTaken;
     float hp, hpPrev;
 } Fight;
 typedef struct { int team; float pos[3]; } Player;
-static void *g_players[4];
-static int g_playerCount = 4;
-static int player_alive_enemy(void *p, int team) { return ((Player *)p)->team != team; }
-static void *bot_soldier(void *p) { return p; }
-static const float *soldier_pos(void *p) { return ((Player *)p)->pos; }
 #include "combat_response.inc"
 
 static void test_reaction(void)
 {
-    Player far = {2,{70,0,0}}, nearBy = {2,{7,0,0}}, ally = {1,{1,0,0}};
-    float pos[3] = {0};
-    Fight f = {0};
-    g_players[0] = &far; g_players[1] = &ally; g_players[2] = &nearBy;
-    assert(unseen_attacker(&f,pos,1) == &nearBy);
-    g_players[0] = &nearBy; g_players[2] = &far;
-    assert(unseen_attacker(&f,pos,1) == &nearBy);
+    Player far={2,{70,0,0}},nearBy={2,{7,0,0}};
+    Fight f={0};
+    assert(!recall_hit(&f,1000));
+    f.target=&nearBy; f.seenAt=800;
+    assert(recall_hit(&f,1000) && !recall_hit(&f,4800));
     f.hpPrev = 100;
     f.lookAt = 1200;
     f.damageAt = 1000;
     record_hit(&f,1000,&far);
-    assert(!f.lookAt && f.hitsTaken == 1 && unseen_attacker(&f,pos,1) == &far);
+    assert(!f.lookAt && f.hitsTaken == 1 && !recall_hit(&f,1000));
     f.lookAt = 1180;
     sample_combat_health(&f,90,1033);
     assert(f.hitsTaken == 1 && f.lookAt == 1180 && f.hitBy == &far);
-    g_players[2] = NULL; // source disconnected
-    assert(unseen_attacker(&f,pos,1) == &nearBy);
+    f.target=NULL; // source disconnected
+    assert(!recall_hit(&f,1100));
     sample_combat_health(&f,80,1433);
     assert(f.hitsTaken == 2 && !f.hitBy && !f.lookAt);
     f.lookAt = 1700;
@@ -159,8 +153,7 @@ static void test_reaction(void)
     assert(f.hitsTaken == 2 && f.lookAt == 1700);
     record_hit(&f,1750,&far); // sustained damage still registers
     assert(f.hitsTaken == 3 && !f.lookAt);
-    nearBy.pos[0] = 81;
-    assert(!unseen_attacker(&f,pos,1));
+    assert(!recall_hit(&f,1800));
 
     // Continuous damage plus HP samples must neither starve nor flood rescans.
     memset(&f,0,sizeof f);
