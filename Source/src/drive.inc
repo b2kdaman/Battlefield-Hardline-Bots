@@ -65,7 +65,8 @@ typedef struct Drive {
                        float motionYawPos[3], stYaw, stTurn; int lastSign, xfKey, stN; ULONGLONG signAt, stAt; float lastFwd, motionPos[3], motionYaw, matrixOff, avoidTurn; ULONGLONG yieldSince; ULONGLONG motionPosAt, motionAt; int motionN; int onNet, onLine, queueing, turningAround; float netGoal[3], cross, queueGap, queueLead, footAhead, speed, speedPos[3], prevErr; ULONGLONG speedAt, queueAt, queueSince, blockStillSince, passUntil, laneUntil; int crewOut; } Drive;
 static Drive g_drv[MAX_BOTS];
 // (On foot: the next time it sits in any vehicle is a new drive. Getting back into the same car kept exitFrom set: it got straight out again.)
-static void vehicle_onfoot_reset(int i) { g_drv[i].veh = NULL; }
+static int roadWait[MAX_BOTS];
+static void vehicle_onfoot_reset(int i) { g_drv[i].veh = NULL; roadWait[i]=-1; }
 static struct { void *v; ULONGLONG at; int flag; } g_crewCall[MAX_BOTS];   // a driver stopped for a flag: its passengers get out too
 static int crew_follow_out(int i, void *v, ULONGLONG t); static void crew_follow_tick(ULONGLONG t); static void getin_tick(ULONGLONG t);   // team play (end of this file)
 static void squad_board_call(int i, void *v, ULONGLONG t); static int squad_coming(int i, void *v, const float *vp, ULONGLONG t);   // squads (end of this file)
@@ -459,6 +460,66 @@ static void roads_load_paint(void)
     for (int k = 0; k <= g_roadN; k++) if (k == g_roadN || g_roadPts[k][0] > 1e8f) { if (k - start >= 2) roads_paint_trail(g_driveMask, g_roadPts + start, k - start); start = k + 1; }
 }
 static unsigned g_roadsSaved;
+#define MAX_TRACKS 24
+static struct { void *v; float pts[400][3]; int n; ULONGLONG lastAt, movedAt; int bot; char who[32]; } g_track[MAX_TRACKS];
+#include "road_memory.inc"
+static char roadFile[MAX_PATH];
+static unsigned char *roadCosts;
+static ULONGLONG roadRefresh;
+
+static void road_save(void)
+{
+    if (!roadFile[0] || !roads.dirty) return;
+    char tmp[MAX_PATH+8];
+    snprintf(tmp,sizeof tmp,"%s.tmp",roadFile);
+    FILE *f=fopen(tmp,"w");
+    if (!f) return;
+    road_write(f);
+    int ok=!ferror(f);
+    if (fclose(f)==0 && ok && MoveFileExA(tmp,roadFile,MOVEFILE_REPLACE_EXISTING))
+        roads.dirty=0;
+}
+static void road_reset(void)
+{
+    roadFile[0]=0;
+    memset(&roads,0,sizeof roads);
+    memset(roadWait,-1,sizeof roadWait);
+    memset(g_track,0,sizeof g_track);
+    nav_set_road_risk(NULL,NULL,NULL);
+    free(roadCosts); roadCosts=NULL; roadRefresh=0;
+}
+static void road_tick(ULONGLONG t)
+{
+    if (!g_levelKey[0] || !g_nav || g_navBuilding) return;
+    if (!roadFile[0]) {
+        CreateDirectoryA("Thugbot_learned",NULL);
+        snprintf(roadFile,sizeof roadFile,"Thugbot_learned\\%s.%d.risk",g_levelKey,H->gamePort);
+        FILE *f=fopen(roadFile,"r");
+        if (f) { road_read(f); fclose(f); }
+    }
+    if (t<roadRefresh || !roads.count || !g_driveMask || g_driveMaskGrid!=g_nav ||
+        g_driveMaskSerial!=g_nav->serial) return;
+    roadRefresh=t+1000;
+    size_t n=(size_t)g_nav->w*g_nav->h*NAV_LAYERS;
+    if (!roadCosts) roadCosts=calloc(n,1);
+    else memset(roadCosts,0,n);
+    if (!roadCosts) return;
+    for (int k=0;k<roads.count;k++) {
+        RoadSite *s=&roads.sites[k];
+        int cost=site_cost(s,t);
+        if (!cost) continue;
+        float step=g_nav->cell;
+        for (int x=-6;x<=6;x++) for (int z=-6;z<=6;z++) {
+            if ((x*x+z*z)*step*step>25) continue;
+            int c=nav_cell_index(g_nav,s->p[0]+step*x,s->p[2]+step*z);
+            if (c<0) continue;
+            for (int j=c*NAV_LAYERS;j<(c+1)*NAV_LAYERS;j++)
+                if (fabsf(g_nav->height[j]-s->p[1])<2.4f && roadCosts[j]<cost)
+                    roadCosts[j]=(unsigned char)cost;
+        }
+    }
+    nav_set_road_risk(g_nav,g_driveMask,roadCosts);
+}
 static int roads_save_trail(float (*pts)[3], int n, const char *who)
 {
     float len = 0; for (int k = 0; k + 1 < n; k++) len += dist2d(pts[k], pts[k + 1]);
@@ -471,19 +532,22 @@ static int roads_save_trail(float (*pts)[3], int n, const char *who)
     if (fprintf(f,"\n")<0) ok=0;
     if (fclose(f)!=0) ok=0;
     if (!ok) { H->log("drive: FAILED writing road to %s",path);return 0; }
-    if (g_driveMask) roads_paint_trail(g_driveMask, pts, n);
+    if (g_nav && g_driveMask && g_driveMaskGrid==g_nav && g_driveMaskSerial==g_nav->serial) roads_paint_trail(g_driveMask, pts, n);
     if (g_roadPts && g_roadN + n + 1 < MAX_ROAD_PTS) { memcpy(g_roadPts + g_roadN, pts, sizeof *pts * n); g_roadN += n; g_roadPts[g_roadN][0] = 1e9f; g_roadN++; }
+    road_shortcut(pts,n);
     g_roadsSaved++;
     H->log("drive: learned a road %s drove - %.0f m, %d points (%u this session)", who, len, n, g_roadsSaved);
     return 1;
 }
-#define MAX_TRACKS 24
-static struct { void *v; float pts[400][3]; int n; ULONGLONG lastAt, movedAt; int bot; char who[32]; } g_track[MAX_TRACKS];
 static void roads_track(void *v, const float *p, int isBot, const char *who, ULONGLONG t)
 {
     int k = 0, freeK = -1;
     for (; k < MAX_TRACKS; k++) { if (g_track[k].v == v) break; if (!g_track[k].v && freeK < 0) freeK = k; }
     if (k == MAX_TRACKS) { if (freeK < 0) return; k = freeK; g_track[k].v = v; g_track[k].n = 0; g_track[k].bot = isBot; snprintf(g_track[k].who, sizeof g_track[k].who, "%s", who); }
+    if (g_track[k].bot!=isBot || t-g_track[k].lastAt>3000) {
+        g_track[k].n=0; g_track[k].bot=isBot;
+        snprintf(g_track[k].who,sizeof g_track[k].who,"%s",who);
+    }
     g_track[k].lastAt = t;
     int n = g_track[k].n;
     if (n && dist2d(p, g_track[k].pts[n - 1]) > 60) { g_track[k].n = 0; n = 0; }   // (a jump: a respawn / a wrong read - start over)
@@ -513,6 +577,8 @@ static const unsigned char *drive_mask(void)
 {
     if (!g_nav || g_navBuilding) return NULL;
     if (g_driveMask && g_driveMaskGrid == g_nav && g_driveMaskSerial == g_nav->serial) return g_driveMask;
+    nav_set_road_risk(NULL,NULL,NULL);
+    free(roadCosts); roadCosts=NULL; roadRefresh=0;
     free(g_driveMask); g_driveMask = NULL;
     free(g_roadComponent); g_roadComponent = NULL;
     int n = g_nav->w * g_nav->h * NAV_LAYERS, open = 0;
@@ -991,13 +1057,14 @@ static void drive_recovery_result(int i, Bot *b, Drive *d, const float *pos, ULO
 {
     if (!d->recoveryAt) return;
     if (t - d->recoveryAt > 55000) {
+        roads.timedOut++;
         bot_outcome(i, "Road recovery timed out", t);
         d->recoveryAt = 0;
         return;
     }
-    if (!d->onNet || b->wp < 0 || b->wp >= b->npts) { d->followingRecovery = 0; return; }
+    if (b->wp < 0 || b->wp >= b->npts) { d->followingRecovery = 0; return; }
     const float *next = b->path + 3 * b->wp;
-    const float *previous = b->wp ? next - 3 : next;
+    const float *previous = b->wp ? next - 3 : d->recoveryFrom;
     float dx = next[0] - previous[0], dz = next[2] - previous[2], len2 = dx * dx + dz * dz;
     float u = len2 > 0.01f ? ((pos[0] - previous[0]) * dx + (pos[2] - previous[2]) * dz) / len2 : 0;
     u = fmaxf(0, fminf(1, u));
@@ -1007,6 +1074,7 @@ static void drive_recovery_result(int i, Bot *b, Drive *d, const float *pos, ULO
         d->followingRecovery = 1;
         memcpy(d->recoveryRoad, pos, 12);
     } else if (dist2d(pos, d->recoveryRoad) >= 30 && dist2d(pos, d->recoveryFrom) >= 30) {
+        roads.recovered++;
         bot_outcome(i, "Recovered and drove 30 m on the road", t);
         d->recoveryAt = 0;
     }
@@ -1035,6 +1103,8 @@ static int drive_journey(int i, Bot *b, Drive *d, void *v, const float *pos, ULO
         block[1] = pos[1];
         block[2] = pos[2] + 6.0f * cosf(yaw);
     }
+    if (issue==MOTION_LOOP) roads.loops++;
+    road_report(block,ROAD_LOOP,i,t);
     bot_outcome(i, issue == MOTION_LOOP ? "Road loop detected; finding another approach" : "Vehicle stalled; finding another approach", t);
     if (d->onNet && drawn_bypass(b, pos, block, yaw, drive_shape(vehicle_name(v)).halfWidth)) {
         d->reverseUntil = d->cornerUntil = d->watchAt = 0;
@@ -1209,6 +1279,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
     Drive *d = &g_drv[i];
     b->why = seat == 0 ? "driving" : "riding";
     if (d->veh != v) {
+        roadWait[i]=-1;
         if (b->crewVeh == v) { static unsigned rl; if (rl++ < 80) H->log("drive: %s reboard done - back in the %s seat %d", (char *)b->player + OFF_PLAYER_NAME, vehicle_name(v), seat); }
         b->crewVeh = NULL; b->npts = 0; b->wp = 0; b->planAt = 0; b->takingAt = 0;   // (its walking route is no use in a car)
         if (!name_is_air(vehicle_name(v))) veh_hp_note(v, 1, 1);
@@ -1239,6 +1310,14 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
     if (!d->progressPos[0] && !d->progressPos[2]) memcpy(d->progressPos, vp, 12);
     if (seat == 0 && d->startAt==t)memcpy(d->rideStart,vp,12);
     if (seat == 0) drive_motion(d, v, vp, t);
+    if (!seat && !name_is_air(vehicle_name(v)) && !is_boat_name(vehicle_name(v)) &&
+        d->speedAt && t-d->speedAt>=300 && t-d->speedAt<2000) {
+        float ds=dist2d(vp,d->speedPos);
+        if (ds>.1f && ds<.08f*(t-d->speedAt)) {
+            roads.travel+=ds;
+            roads.advance+=dist2d(d->speedPos,b->target)-dist2d(vp,b->target);
+        }
+    }
     if (seat == 0 && t - d->speedAt >= 300) { float ds = dist2d(vp, d->speedPos), dt = (t - d->speedAt) / 1000.0f; if (d->speedAt && dt < 2 && ds / dt < 80) d->speed = ds / dt; memcpy(d->speedPos, vp, 12); d->speedAt = t; }
     if (seat>0 && repair_exit(i,v,t)) { b->buttons=(t/250)%2 ? BTN_EXIT : BTN_BOARD_RELEASE; b->fwd=b->strafe=0; return 1; }
     if (seat==0 && repair_halt(i,b,v,t)) { b->fwd=b->strafe=b->turn=0; b->buttons=0; b->why="waiting for mechanic"; d->progressAt=t; memcpy(d->progressPos,vp,12); return 1; }
@@ -1428,6 +1507,11 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
             vn=b->jobCar==v && !pickup?riptide_depart(vp,b->target,b->path,BRAIN_PATH_MAX):0;
             if(!vn)vn=vnet_path(vp,b->target,b->path,BRAIN_PATH_MAX);
         }
+        int fallback=0;
+        static float alternate[BRAIN_PATH_MAX*3];
+        if (vn && !netKeep && road_conflict(vp,b->path,vn,t)) {
+            fallback=vn; memcpy(alternate,b->path,12*vn); vn=0;
+        }
         if (vn && g_vnetLead && dist2d(vp, b->path) > 20) {   // it starts away from the car: by road to its start, not straight at it through the walls
             static float lead[BRAIN_PATH_MAX * 3];
             int ln = nav_find_path(g_nav, ray_cast, from[0], from[1], from[2], b->path[0], b->path[1], b->path[2], lead, BRAIN_PATH_MAX);
@@ -1443,6 +1527,13 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         if (vn) { if (dist2d(&b->path[(vn - 1) * 3], b->target) < 40) memcpy(d->roadGoal, &b->path[(vn - 1) * 3], 12); else d->roadGoal[0] = 0;   /* (a route part of the way: the road map on from its end) */ static unsigned vl; if (vl++ < 20) H->log("drive: %s takes a saved vehicle route to its flag (%d points)", (char *)b->player + OFF_PLAYER_NAME, vn); }
         int n = vnDeferred || (netKeep && !vn) ? 0 : vn ? vn : nav_find_path(g_nav, ray_cast, from[0], from[1], from[2], to[0], to[1], to[2], b->path, BRAIN_PATH_MAX);
         int deferred = vnDeferred || (netKeep && !vn) || (!n && nav_last_deferred());
+        if (!deferred && fallback && (!n || dist2d(b->path+3*(n-1),to)>10) &&
+            dist2d(vp,alternate)<=20 && vnet_join_clear(vp,alternate)) {
+            memcpy(b->path,alternate,12*fallback);
+            n=vn=fallback; d->onNet=1; d->onLine=0;
+            memcpy(d->netGoal,b->target,12);
+            memcpy(d->roadGoal,alternate+3*(n-1),12);
+        }
         if (netKeep && !vn) b->planAt = t;
         nav_set_path_owner(-1); nav_set_path_mask(NULL); nav_set_vehicle_avoid(NULL,0); nav_set_vehicle_width(1.5f);
         if (!n && !deferred) {
@@ -1611,6 +1702,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         if (fabsf(d->watchArc) > 3.5f && d->watchTravel > 13) {
             H->log("drive: %s turned %.0f degrees without advancing waypoint %d, finding another road entry", (char *)b->player + OFF_PLAYER_NAME, fabsf(d->watchArc)*57.2958f, b->wp);
             memcpy(d->failedStart,q,12); d->retryStartUntil=t+14000;
+            roads.loops++; road_report(q,ROAD_LOOP,i,t);
             avoid_road(d,q,t);
             b->npts = b->wp = 0; b->planAt = 0; b->fwd = d->speed > 3 ? -0.5f : 0;
             nav_cancel_path(i); return 1;
@@ -1726,6 +1818,7 @@ static int vehicle_think(int i, Bot *b, void *v, int seat, int team)
         float previewYaw=yaw+fmaxf(-.5f,fminf(.5f,err*.6f));
         if (!drive_supported(road_surface,vp,yaw,nearDist,car.halfWidth,nearDist*slope)) {
             float edge[3]={vp[0]+sinf(yaw)*nearDist,vp[1],vp[2]+cosf(yaw)*nearDist};
+            road_report(edge,ROAD_EDGE,i,t);
             avoid_road(d,edge,t);
             b->wp=b->npts=0; b->planAt=0; nav_cancel_path(i);
             start_reverse(d,vp,t+1600,d->reverseTurn>0 ? -1.f : 1.f,0);
@@ -1870,6 +1963,7 @@ static float route_gap(const Bot *b, const float *from, const float *q, float si
 static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONGLONG t)
 {
     const float *block=NULL;
+    int waitingFor=-1; roadWait[i]=-1;
     float gap = 99, blockSpeed = 0; int parked = 0, wasQueueing = d->queueing;
     d->queueGap = 99; d->queueLead = 0; d->queueing = 0;
     if (!g_vehQueue || !b->npts || b->wp<0 || b->wp >= b->npts || t < d->passUntil) { d->queueSince = d->blockStillSince = 0; return; }
@@ -1893,7 +1987,7 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
             continue;
         }
         if (g < gap) {
-            gap = g; block = q; blockSpeed = sp2; parked = 0;
+            gap = g; block = q; waitingFor=ob; blockSpeed = sp2; parked = 0;
             float away = (w[0]*(q[0]-vp[0]) + w[1]*(q[2]-vp[2])) / fmaxf(dd, .5f);
             d->queueLead = fmaxf(0, fminf(away, d->speed));
         }
@@ -1902,7 +1996,7 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
         KnownVeh *kv = &g_knownVeh[k];
         if (kv->v == v || kv->occupied || t - kv->seenAt > 3000 || dist2d(vp, kv->pos) > DRIVE_QUEUE_REACH + 2 || name_is_air(kv->name)) continue;
         float g = route_gap(b, vp, kv->pos, side-.6f, DRIVE_QUEUE_REACH);
-        if (g >= 0 && g < gap) { gap = g; block=kv->pos; blockSpeed = 0; parked = 1; d->queueLead = 0; }
+        if (g >= 0 && g < gap) { gap = g; block=kv->pos; waitingFor=-1; blockSpeed = 0; parked = 1; d->queueLead = 0; }
     }
     // Yield before converging paths reach the same lane, including garage exits.
     for(int j=0;j<H->botCount;j++){
@@ -1926,7 +2020,7 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
                 if (drive_crossing(a,z,c,e,&mine,&theirs) && mine+along<=30 && theirs+travel<=30) {
                     crossing=1;
                     if (mine+along<gap && drive_yield_at_crossing(mine+along,theirs+travel,d->speed,lead->speed,i,j)) {
-                        gap=mine+along; block=here; blockSpeed=lead->speed; parked=0; d->queueLead=0;
+                        gap=mine+along; block=here; waitingFor=j; blockSpeed=lead->speed; parked=0; d->queueLead=0;
                     }
                 }
                 travel+=dist2d(c,e); c=e;
@@ -1939,14 +2033,18 @@ static void route_queue(int i, Bot *b, Drive *d, void *v, const float *vp, ULONG
             if(mine<6 || mine>22)continue;
             float theirs=route_gap(other,here,merge,2.4f,24);
             if(theirs<0 || (theirs>mine-3 && (theirs>mine+3 || j>i)))continue;
-            if(mine<gap){gap=mine;block=here;blockSpeed=lead->speed;parked=0;d->queueLead=0;}
+            if(mine<gap){gap=mine;block=here;waitingFor=j;blockSpeed=lead->speed;parked=0;d->queueLead=0;}
             break;
         }
     }
     d->queueGap=gap;
     if (gap >= (wasQueueing ? 13.f : 11.5f)) { d->queueSince = d->blockStillSince = 0; return; }
     if (blockSpeed > 1.5f) d->blockStillSince = 0; else if (!d->blockStillSince) d->blockStillSince = t;
-    if (d->blockStillSince && t - d->blockStillSince > (parked ? 5000u : 20000u)) {
+    if (d->blockStillSince) roadWait[i]=waitingFor;
+    int cycle=d->blockStillSince && t-d->blockStillSince>2500 && road_deadlock(i,roadWait,H->botCount);
+    if (cycle || (d->blockStillSince && t - d->blockStillSince > (parked ? 5000u : 20000u))) {
+        roadWait[i]=-1;
+        if (block) { roads.jams++; road_report(block,ROAD_TRAFFIC,i,t); }
         if(block && d->onNet && drawn_bypass(b,vp,block,drive_yaw(d,v,t),drive_shape(vehicle_name(v)).halfWidth)){
             d->queueSince=d->blockStillSince=0;d->queueGap=99;d->passUntil=t+450;
             d->previewAt=d->laneUntil=d->watchAt=0;
@@ -2105,7 +2203,7 @@ static void vehicles_track(void)
     }
 }
 static void aimlearn_save(void);   // aimlearn.inc
-static void vehicles_level_reset(void) { aimlearn_save(); g_knownVehN = 0; g_vehScanAt = now_ms() - 75000; /* (the regular scan: 15 s after the load) */ g_vehLevelAt = now_ms(); g_vehLevelScans = 0; if (H->image) vehicle_class_note(H->image + 0x27a02e0); }
+static void vehicles_level_reset(void) { road_reset(); aimlearn_save(); g_knownVehN = 0; g_vehScanAt = now_ms() - 75000; /* (the regular scan: 15 s after the load) */ g_vehLevelAt = now_ms(); g_vehLevelScans = 0; if (H->image) vehicle_class_note(H->image + 0x27a02e0); }
 
 // A bot on foot going to a flag over 120 m away: an empty known vehicle within 50 m (nobody else walking to it).
 // Returns its index (and claims it), or -1.

@@ -43,6 +43,18 @@ static void live_snapshot(void)
     if (!f) return;
     char key[64]; map_key(key, sizeof key);
     fputs("{\"map\":", f); live_string(f, key);
+    fprintf(f,",\"driving\":{\"loops\":%u,\"jams\":%u,\"recovered\":%u,\"timeouts\":%u,\"repairs\":%u,\"metres\":%.0f,\"advance\":%.0f,\"sites\":[",
+        roads.loops,roads.jams,roads.recovered,roads.timedOut,roads.repairs,
+        isfinite(roads.travel)?roads.travel:0,isfinite(roads.advance)?roads.advance:0);
+    int marks=0;
+    for (int j=0;j<roads.count;j++) {
+        const RoadSite *s=&roads.sites[j];
+        if (!site_cost(s,t)) continue;
+        if (marks++) fputc(',',f);
+        fputs("{\"p\":",f); live_point(f,s->p);
+        fprintf(f,",\"repeated\":%s}",s->confidence>=2?"true":"false");
+    }
+    fputs("]}",f);
     fputs(",\"round\":", f); live_string(f, g_levelKey);
     fprintf(f,",\"session\":\"%d-%lu-%llu\",\"tick\":%llu,\"radio\":[",H->gamePort,GetCurrentProcessId(),roundStarted,t);
     for(int team=1;team<=2;team++){

@@ -27,6 +27,16 @@
 
 static const int kDir[8][2] = {{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}};
 static const unsigned char *g_pathMask;   // vehicles: only these nodes (NULL = soldiers)
+static const NavGrid *riskGrid;
+static const unsigned char *riskMask,*riskCosts;
+void nav_set_road_risk(const NavGrid *g,const unsigned char *mask,const unsigned char *costs)
+{
+    riskGrid=g; riskMask=mask; riskCosts=costs;
+}
+static int road_risk(const NavGrid *g,int node)
+{
+    return g_pathMask && g==riskGrid && g_pathMask==riskMask && riskCosts ? riskCosts[node] : 0;
+}
 static float g_vehicleWidth = 1.5f;
 static float g_vehicleAvoid[NAV_VEHICLE_AVOIDS][4];
 void nav_add_vehicle_avoid(const float *position,float radius)
@@ -628,7 +638,7 @@ static int straight_walkable_at(const NavGrid *g, int a, int b, double footTime)
         // Adjacent A* edges remain available through mandatory doorways.
         if (!g_pathMask && node != b &&
             (footTime > 0 ? foot_penalty(g,node,footTime) > 0 : recent_walk_loop(g,node))) return 0;
-        if (g_pathMask && g_pathMask[node] == 5 && node != b) return 0;   // no short cut past a tree trunk
+        if (g_pathMask && (g_pathMask[node] == 5 || road_risk(g,node)) && node != b) return 0;   // no short cut past a tree trunk
         if (!g_pathMask && TREE_DIST(g) && TREE_DIST(g)[node] <= TREE_NEAR_DM && node != b) return 0;
         x += mx;
         z += mz;
@@ -1640,7 +1650,7 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
                         g_roadMask && g_roadMask[nb] == 1 ? 0.6f : g_roadMask && g_roadMask[nb] == 2 ? 0.85f : 1.0f;   // roads
             if (!g_pathMask && g_treeDist && g_treeDist[nb] <= TREE_NEAR_DM) mul *= 6.0f;   // round a tree, not into it
             if (!g_pathMask && g->edges[nb] != 0xff && !(g->flags[nb] & NAV_WATER)) mul *= 1.5f;   // beside a wall / edge: a cell off it where there is room
-            float cost = gs[cur] + step * mul + (climb > 0 ? climb * 2.0f : 0);
+            float cost = gs[cur] + step * (mul+road_risk(g,nb)) + (climb > 0 ? climb * 2.0f : 0);
             if(!g_pathMask) {
                 cost+=foot_penalty(g,nb,footTime);
                 // Prefer a continuous slope over climbing a narrow wall cap and dropping off it.
@@ -1667,7 +1677,7 @@ int nav_find_path_sync(const NavGrid *g, NavRayFn ray, float sx, float sy, float
             if (nl < 0) continue;
             int nb = nc * L + nl;
             if (g_pathMask && (!g_pathMask[nb] || vehicle_edge_in_jam(g,cur,nb))) continue;
-            float cost = gs[cur] + g->cell + (g_pathMask ? 2.0f : FENCE_COST + foot_penalty(g,nb,footTime));
+            float cost = gs[cur] + g->cell + (g_pathMask ? 2.0f + road_risk(g,nb)*g->cell : FENCE_COST + foot_penalty(g,nb,footTime));
             if (CLOSED(nb)) continue;
             if (!SEEN(nb) || cost < gs[nb]) {
                 gs[nb] = cost;

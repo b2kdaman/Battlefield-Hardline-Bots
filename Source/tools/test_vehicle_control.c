@@ -6,6 +6,29 @@
 static float wrap_pi(float a) { return atan2f(sinf(a),cosf(a)); }
 static float dist2d(const float *a,const float *b) { return hypotf(a[0]-b[0],a[2]-b[2]); }
 #include "drive_control.inc"
+#include "road_memory.inc"
+
+static void shared_roads(void)
+{
+    float p[]={10,0,0}, from[]={0,0,0}, to[]={20,0,0}, above[]={20,8,0};
+    road_report(p,ROAD_TRAFFIC,0,100);
+    assert(road_conflict(from,to,1,200) && !road_conflict(from,to,1,15000));
+    road_report(p,ROAD_LOOP,1,20000);
+    road_report(p,ROAD_LOOP,1,21000);
+    assert(!road_conflict(from,to,1,60000));
+    road_report(p,ROAD_EDGE,2,24000);
+    assert(road_conflict(from,to,1,60000));
+    assert(!road_conflict((float[]){0,8,0},above,1,60000));
+    FILE *f=tmpfile(); assert(f);
+    road_write(f); rewind(f); memset(&roads,0,sizeof roads); road_read(f); fclose(f);
+    assert(roads.count==1 && roads.sites[0].confidence==3 && !roads.sites[0].until);
+    float trail[][3]={{0,0,0},{10,0,0},{20,0,0}};
+    assert(road_shortcut(trail,3) && !road_conflict(from,to,1,70000));
+    assert(!road_shortcut(trail,2));
+    int waiting[]={1,2,0,-1};
+    assert(!road_deadlock(0,waiting,4) && road_deadlock(2,waiting,4));
+    waiting[1]=-1; assert(!road_deadlock(2,waiting,4));
+}
 
 static float deckWidth, floorY;
 static int deck(const float *a,const float *b,float *hit,float *normal)
@@ -90,6 +113,11 @@ static void detours(void)
     for (int k=0;k<35*L;k+=L) { flags[k]=NAV_WALKABLE; edges[k]=0xff; road[k]=1; }
     float jam[]={6,0,4},out[96];
     nav_set_path_mask(road);
+    unsigned char risk[35*L]={0}; risk[17*L]=20;
+    nav_set_road_risk(&g,road,risk);
+    int detour=nav_find_path(&g,NULL,0,0,4,12,0,4,out,32);
+    assert(detour>1 && out[3*detour-3]==12 && out[3*detour-1]==4);
+    nav_set_road_risk(NULL,NULL,NULL);
     nav_set_path_owner(1); nav_set_vehicle_width(.8f);
     nav_set_vehicle_avoid(p,1); nav_add_vehicle_avoid(jam,1.5f);
     assert(!nav_find_path(&g,NULL,0,0,4,12,0,4,out,32));
@@ -134,7 +162,7 @@ static void bypass(void)
 
 int main(void)
 {
-    handling(); test_traffic(); detours(); bypass();
+    shared_roads(); handling(); test_traffic(); detours(); bypass();
     puts("Vehicle handling, deck clearance, traffic, route isolation and bypass tests passed");
     return 0;
 }

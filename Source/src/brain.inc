@@ -266,8 +266,10 @@ static void brain_paths(char *nav, size_t navSize, char *learn, size_t learnSize
     map_path(learn, learnSize, "Thugbot_learned", ".v2.learn");   // v2: fresh - v1 learned downed bodies as stuck spots
 }
 
+static void road_save(void);
 static void learn_save(void)
 {
+    road_save();
     if (!g_learn || !g_learn->dirty || !g_levelKey[0]) return;
     char nav[160], path[160];
     brain_paths(nav, sizeof nav, path, sizeof path);
@@ -2798,6 +2800,7 @@ static void brain_tick(void)
     if (InterlockedExchange(&g_ctfScanDo, 0)) ctf_scan(1, NULL, NULL);
     combat_frame();   // [combat.inc hook]
     vehicles_learn_soldier_vt();
+    road_tick(now_ms());
     vehicles_track();
     { ULONGLONG tt = now_ms(); crew_follow_tick(tt); getin_tick(tt); }   // team play (drive.inc)
     heli_watch_humans();

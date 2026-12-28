@@ -154,6 +154,7 @@ int nav_label_at(const NavGrid *g, const int *labels, float x, float y, float z)
 int nav_landing_on(const NavGrid *g, const unsigned char *mask, const int *labels, int label, float sx, float sz, float gx, float gz,
                    float walkW, float minStart, float *water);
 // Soldiers too prefer roads: with a drive mask set here, paved nodes (class 1) cost x0.6 and smooth ones (2) x0.85.
+void nav_set_road_risk(const NavGrid *g,const unsigned char *mask,const unsigned char *costs);
 void nav_set_road_mask(const NavGrid *g, const unsigned char *mask);
 // Special one-way links (ladders): from the node at a to the node at b, with an extra cost. Paths through one keep a
 // and b as exact waypoints; nav_path_link(k) names the link whose far end is waypoint k of the last nav_find_path
