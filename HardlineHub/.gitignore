@@ -1,0 +1,7 @@
+/target/
+/HardlineHub.exe
+/preview*.png
+/before-*/
+/*.ini
+/test-*.txt
+/*.lnk

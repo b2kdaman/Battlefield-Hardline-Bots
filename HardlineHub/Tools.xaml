@@ -1,0 +1,161 @@
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ Width="1000" Height="618" Background="#101317" TextElement.FontFamily="Segoe UI" TextElement.Foreground="#F4F6F8" TextElement.FontSize="13">
+ <Grid.Resources>
+  <Style x:Key="FlatList" TargetType="ListBoxItem">
+   <Setter Property="Foreground" Value="#DFE5EA"/><Setter Property="Template"><Setter.Value>
+    <ControlTemplate TargetType="ListBoxItem">
+     <Border x:Name="Tile" Background="Transparent" Padding="6,4" BorderThickness="2,0,0,0" BorderBrush="Transparent" CornerRadius="3">
+      <ContentPresenter VerticalAlignment="Center"/>
+     </Border>
+     <ControlTemplate.Triggers>
+      <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Tile" Property="Background" Value="#29333F"/></Trigger>
+      <Trigger Property="IsSelected" Value="True"><Setter TargetName="Tile" Property="Background" Value="#333E4B"/><Setter TargetName="Tile" Property="BorderBrush" Value="#FF994C"/></Trigger>
+     </ControlTemplate.Triggers>
+    </ControlTemplate>
+   </Setter.Value></Setter>
+  </Style>
+ </Grid.Resources>
+ <Grid Margin="22,17,22,14">
+  <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="54"/></Grid.RowDefinitions>
+  <Grid x:Name="ServerTools">
+   <Grid.RowDefinitions><RowDefinition Height="102"/><RowDefinition Height="14"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+   <UniformGrid Columns="4" Margin="0,0,-12,0">
+    <Grid Margin="0,0,12,0">
+     <Decorator x:Name="Slot_Card1" />
+     <Grid IsHitTestVisible="False" Margin="13,10,12,9">
+      <Grid.RowDefinitions><RowDefinition Height="24"/><RowDefinition Height="30"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+      <DockPanel><TextBlock Text="Server 1" FontWeight="SemiBold" FontSize="16"/><Decorator x:Name="Slot_CardState1" HorizontalAlignment="Right" VerticalAlignment="Center"/></DockPanel>
+      <TextBlock x:Name="Map1" Grid.Row="1" VerticalAlignment="Center" Foreground="#C6D3DF" TextTrimming="CharacterEllipsis"/>
+      <TextBlock x:Name="Players1" Grid.Row="2" Foreground="#A9B7C6" FontSize="12" VerticalAlignment="Center"/>
+     </Grid>
+     <Decorator x:Name="Slot_CardJoin1" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,6,2" Width="66"/>
+    </Grid>
+    <Grid Margin="0,0,12,0">
+     <Decorator x:Name="Slot_Card2" />
+     <Grid IsHitTestVisible="False" Margin="13,10,12,9">
+      <Grid.RowDefinitions><RowDefinition Height="24"/><RowDefinition Height="30"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+      <DockPanel><TextBlock Text="Server 2" FontWeight="SemiBold" FontSize="16"/><Decorator x:Name="Slot_CardState2" HorizontalAlignment="Right" VerticalAlignment="Center"/></DockPanel>
+      <TextBlock x:Name="Map2" Grid.Row="1" VerticalAlignment="Center" Foreground="#C6D3DF" TextTrimming="CharacterEllipsis"/>
+      <TextBlock x:Name="Players2" Grid.Row="2" Foreground="#A9B7C6" FontSize="12" VerticalAlignment="Center"/>
+     </Grid>
+     <Decorator x:Name="Slot_CardJoin2" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,6,2" Width="66"/>
+    </Grid>
+    <Grid Margin="0,0,12,0">
+     <Decorator x:Name="Slot_Card3" />
+     <Grid IsHitTestVisible="False" Margin="13,10,12,9">
+      <Grid.RowDefinitions><RowDefinition Height="24"/><RowDefinition Height="30"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+      <DockPanel><TextBlock Text="Server 3" FontWeight="SemiBold" FontSize="16"/><Decorator x:Name="Slot_CardState3" HorizontalAlignment="Right" VerticalAlignment="Center"/></DockPanel>
+      <TextBlock x:Name="Map3" Grid.Row="1" VerticalAlignment="Center" Foreground="#C6D3DF" TextTrimming="CharacterEllipsis"/>
+      <TextBlock x:Name="Players3" Grid.Row="2" Foreground="#A9B7C6" FontSize="12" VerticalAlignment="Center"/>
+     </Grid>
+     <Decorator x:Name="Slot_CardJoin3" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,6,2" Width="66"/>
+    </Grid>
+    <Grid Margin="0,0,12,0">
+     <Decorator x:Name="Slot_Card4" />
+     <Grid IsHitTestVisible="False" Margin="13,10,12,9">
+      <Grid.RowDefinitions><RowDefinition Height="24"/><RowDefinition Height="30"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+      <DockPanel><TextBlock Text="Server 4" FontWeight="SemiBold" FontSize="16"/><Decorator x:Name="Slot_CardState4" HorizontalAlignment="Right" VerticalAlignment="Center"/></DockPanel>
+      <TextBlock x:Name="Map4" Grid.Row="1" VerticalAlignment="Center" Foreground="#C6D3DF" TextTrimming="CharacterEllipsis"/>
+      <TextBlock x:Name="Players4" Grid.Row="2" Foreground="#A9B7C6" FontSize="12" VerticalAlignment="Center"/>
+     </Grid>
+     <Decorator x:Name="Slot_CardJoin4" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,6,2" Width="66"/>
+    </Grid>
+   </UniformGrid>
+   <Grid Grid.Row="2">
+    <Grid.ColumnDefinitions><ColumnDefinition Width="307"/><ColumnDefinition Width="14"/><ColumnDefinition Width="332"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+    <Border Style="{DynamicResource PanelHub}" Padding="14,13,14,8">
+     <DockPanel>
+      <UniformGrid DockPanel.Dock="Top" Columns="4" Margin="0,0,-4,4">
+       <Button x:Name="PaneMatch" Style="{DynamicResource Nav}" Content="Match" Padding="2,8" FontSize="13" Margin="0,0,4,0"/>
+       <Button x:Name="PaneBots" Style="{DynamicResource Nav}" Content="Bots" Padding="2,8" FontSize="13" Margin="0,0,4,0"/>
+       <Button x:Name="PaneProfile" Style="{DynamicResource Nav}" Content="Profile" Padding="2,8" FontSize="13" Margin="0,0,4,0"/>
+       <Button x:Name="PaneMore" Style="{DynamicResource Nav}" Content="More" Padding="2,8" FontSize="13" Margin="0,0,4,0"/>
+      </UniformGrid>
+      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" x:Name="SettingsScroll">
+       <StackPanel Margin="0,0,2,0">
+        <StackPanel x:Name="MatchPane">
+         <TextBlock Text="SERVER CONTROLS" Style="{DynamicResource Tag}" Margin="0,10,0,7"/>
+         <UniformGrid Columns="2" Margin="0,0,-6,0"><Decorator x:Name="Slot_BtnStart" /><Decorator x:Name="Slot_BtnStop" /><Decorator x:Name="Slot_BtnRestart" /><Decorator x:Name="Slot_BtnRound" /><Decorator x:Name="Slot_BtnNext" /><Decorator x:Name="Slot_BtnVeh" /></UniformGrid>
+         <TextBlock Text="TICKETS ON START" Style="{DynamicResource Tag}" Margin="0,10,0,7"/>
+         <StackPanel Orientation="Horizontal" Margin="0,1,0,5"><Decorator x:Name="Slot_BtnTixDn" Width="39"/><Decorator x:Name="Slot_TxtTix" Width="58"/><Decorator x:Name="Slot_BtnTixUp" Width="39"/></StackPanel>
+         <Decorator x:Name="Slot_ChkTicketUnranked" />
+         <Decorator x:Name="Slot_TicketScale" />
+         <TextBlock x:Name="Details" Style="{DynamicResource Caption}" FontSize="12" Margin="0,14,0,2" TextWrapping="Wrap"/>
+        </StackPanel>
+        <StackPanel x:Name="BotsPane" Visibility="Collapsed">
+         <TextBlock Text="BOT COUNT" Style="{DynamicResource Tag}" Margin="0,10,0,7"/>
+         <Decorator x:Name="Slot_ChkAutoBots" /><Decorator x:Name="Slot_BotsCaption" />
+         <StackPanel Orientation="Horizontal" Margin="0,1,0,5"><Decorator x:Name="Slot_BtnBotsDn" Width="39"/><Decorator x:Name="Slot_TxtBots" Width="58"/><Decorator x:Name="Slot_BtnBotsUp" Width="39"/><Decorator x:Name="Slot_BtnBotsOn" Width="135"/></StackPanel>
+         <TextBlock Text="ALL SERVERS" Style="{DynamicResource Tag}" Margin="0,10,0,7"/>
+         <UniformGrid Columns="2" Margin="0,0,-6,0"><Decorator x:Name="Slot_BtnDiff" /><Decorator x:Name="Slot_BtnAimLearn" /><Decorator x:Name="Slot_BtnAimMax" /><Decorator x:Name="Slot_BtnVehDmg" /><Decorator x:Name="Slot_BtnBotChat" /><Decorator x:Name="Slot_BtnBanter" /></UniformGrid>
+         <TextBlock Margin="0,8,0,0" Text="Changes to shared bot settings take effect during play." TextWrapping="Wrap" Style="{DynamicResource Caption}"/>
+        </StackPanel>
+        <StackPanel x:Name="ProfilePane" Visibility="Collapsed">
+         <TextBlock Text="LOCAL PROFILE" Style="{DynamicResource Tag}" Margin="0,10,0,7"/>
+         <TextBlock x:Name="ProfileInfo" Foreground="#74E2B1" TextWrapping="Wrap" Margin="0,1,0,14"/>
+         <TextBlock Text="Username" Style="{DynamicResource Caption}"/><Decorator x:Name="Slot_TxtProfUser" />
+         <TextBlock Text="Password" Style="{DynamicResource Caption}"/><Decorator x:Name="Slot_TxtProfPass" />
+         <TextBlock Text="Leave the password blank to reuse the saved password for this username." TextWrapping="Wrap" Style="{DynamicResource Caption}" Margin="0,0,0,14"/>
+         <Decorator x:Name="Slot_BtnProfSave" />
+         <TextBlock Text="Signing in saves this profile for your Windows account. Clear the username and save to forget it." Foreground="#9DACBC" TextWrapping="Wrap" Margin="0,6,0,0"/>
+        </StackPanel>
+        <StackPanel x:Name="MorePane" Visibility="Collapsed">
+         <TextBlock Text="LOCAL SERVICES" Style="{DynamicResource Tag}" Margin="0,10,0,7"/>
+         <UniformGrid Columns="2" Margin="0,0,-6,0"><Decorator x:Name="Slot_BtnBackStart" /><Decorator x:Name="Slot_BtnBackStop" /></UniformGrid>
+         <TextBlock Text="TOOLS" Style="{DynamicResource Tag}" Margin="0,10,0,7"/>
+         <UniformGrid Columns="2" Margin="0,0,-6,0"><Decorator x:Name="Slot_BtnLearned" /><Decorator x:Name="Slot_Btn3D" /><Decorator x:Name="Slot_BtnGitHub" /><Decorator x:Name="Slot_BtnClassic" /></UniformGrid>
+         <TextBlock Text="LAUNCHER" Style="{DynamicResource Tag}" Margin="0,10,0,7"/>
+         <UniformGrid Columns="2" Margin="0,0,-6,0"><Decorator x:Name="Slot_BtnCheckUpd" /><Decorator x:Name="Slot_BtnUpdate" /></UniformGrid>
+         <TextBlock Style="{DynamicResource Caption}" Margin="0,8,0,0" TextWrapping="Wrap" Text="An upstream launcher update may replace the custom bot build."/>
+        </StackPanel>
+       </StackPanel>
+      </ScrollViewer>
+     </DockPanel>
+    </Border>
+    <Border Grid.Column="2" Style="{DynamicResource PanelHub}" Padding="14,15,14,8">
+     <DockPanel>
+      <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+       <Viewbox Width="19" Height="19" Margin="0,2,8,0" VerticalAlignment="Top"><Canvas Width="24" Height="24"><Path x:Name="RotationIcon" Stroke="#FFA65D" StrokeThickness="2" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/></Canvas></Viewbox><TextBlock x:Name="RotationTitle" Text="Rotation" FontSize="17" FontWeight="SemiBold"/>
+       <TextBlock x:Name="LengthLabel" HorizontalAlignment="Right" Style="{DynamicResource Caption}" VerticalAlignment="Center"/>
+      </DockPanel>
+      <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+       <Grid Margin="0,0,-6,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="65"/><ColumnDefinition Width="65"/></Grid.ColumnDefinitions>
+        <Decorator x:Name="Slot_BtnPlay" /><Decorator x:Name="Slot_BtnUp" Grid.Column="1"/><Decorator x:Name="Slot_BtnDown" Grid.Column="2"/>
+       </Grid>
+       <UniformGrid Columns="2" Margin="0,0,-6,0"><Decorator x:Name="Slot_BtnRowMode" /><Decorator x:Name="Slot_BtnRemove" /></UniformGrid>
+      </StackPanel>
+      <Decorator x:Name="Slot_LstRot" />
+     </DockPanel>
+    </Border>
+    <Border Grid.Column="4" Style="{DynamicResource PanelHub}" Padding="14,15,14,8">
+     <DockPanel>
+      <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10"><Viewbox Width="19" Height="19" Margin="0,2,8,0" VerticalAlignment="Top"><Canvas Width="24" Height="24"><Path x:Name="LibraryIcon" Stroke="#FFA65D" StrokeThickness="2" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/></Canvas></Viewbox><TextBlock Text="Map library" FontSize="17" FontWeight="SemiBold"/>
+       <TextBlock x:Name="MapCount" HorizontalAlignment="Right" Style="{DynamicResource Caption}" VerticalAlignment="Center"/>
+      </DockPanel>
+      <StackPanel DockPanel.Dock="Bottom">
+       <DockPanel Margin="0,10,0,7"><TextBlock Text="Mode" VerticalAlignment="Center" Margin="0,0,10,0" Style="{DynamicResource Caption}"/><Decorator x:Name="Slot_LstModes" Height="34"/></DockPanel>
+       <UniformGrid Columns="3" Margin="0,0,-6,0"><Decorator x:Name="Slot_BtnAdd" /><Decorator x:Name="Slot_BtnAllMode" /><Decorator x:Name="Slot_BtnFill" /></UniformGrid>
+      </StackPanel>
+      <Decorator x:Name="Slot_LstMaps" />
+     </DockPanel>
+    </Border>
+   </Grid>
+  </Grid>
+  <Grid x:Name="MapTools" Visibility="Collapsed">
+   <Grid.ColumnDefinitions><ColumnDefinition Width="238"/><ColumnDefinition Width="12"/><ColumnDefinition/></Grid.ColumnDefinitions>
+   <Border Style="{DynamicResource PanelHub}" Padding="13">
+    <DockPanel>
+     <StackPanel DockPanel.Dock="Top"><Decorator x:Name="Slot_BtnShow3D" /><TextBlock Text="LEARNED MAPS" Style="{DynamicResource Tag}" Margin="0,10,0,7"/></StackPanel>
+     <StackPanel DockPanel.Dock="Bottom"><UniformGrid Columns="2" Margin="0,10,-6,-6"><Decorator x:Name="Slot_BtnMapReload" /><Decorator x:Name="Slot_BtnMapBrowser" /></UniformGrid></StackPanel>
+     <Decorator x:Name="Slot_LstReports" />
+    </DockPanel>
+   </Border>
+   <Border Grid.Column="2" Style="{DynamicResource PanelHub}"><Decorator x:Name="Slot_WebHost" /></Border>
+  </Grid>
+  <Border Grid.Row="1" Margin="0,12,0,0" CornerRadius="5" Background="#181D22" Padding="14,0">
+   <DockPanel VerticalAlignment="Center"><TextBlock Text="STATUS" Style="{DynamicResource Tag}" Foreground="#FFAD6F" Margin="0,0,14,0"/>
+    <TextBlock x:Name="StatusMessage" TextTrimming="CharacterEllipsis" Foreground="#D2DBE3" FontSize="13"/>
+   </DockPanel>
+  </Border>
+ </Grid>
+</Grid>

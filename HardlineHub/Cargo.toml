@@ -1,0 +1,21 @@
+[package]
+name = "HardlineHub"
+version = "1.0.0"
+edition = "2024"
+publish = false
+[dependencies]
+serde_json = "1"
+windows-sys = { version = "0.61.2", features = [
+ "Win32_Foundation","Win32_Security","Win32_System_Diagnostics_ToolHelp",
+ "Win32_System_Threading","Win32_System_Console","Win32_UI_WindowsAndMessaging"
+] }
+
+[build-dependencies]
+embed-resource = "3.0.9"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
