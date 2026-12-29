@@ -36,7 +36,7 @@ typedef struct Settings {
 static Settings g_set = { 2, 1, 0.3f, 1, 1, 0, 1 };
 static int variedBots=1;
 
-static int g_hotwireDriving=1, g_hotwireTrace;
+static int g_hotwireDriving=1, g_hotwireTrace, g_hybridDriving=1;
 static int g_heliMode;   // drive.inc
 static int g_spawnSeatPctIni = 0;
 static int g_vehDmgHumansPct = 100; static float g_mgScale = 2.0f;   // MgDamageScale: what a bot on a vehicle gun seat deals, x   // core.c h_onDamage: damage a bot in a vehicle does to a human player, percent   // spawnseat.inc
@@ -80,6 +80,7 @@ static void settings_load(void)
     g_set.defendShare = fmaxf(0, fminf(0.8f, (float)atof(v)));
     g_set.combat = GetPrivateProfileIntA("Thugbot", "Combat", 1, path);
     g_set.peek = GetPrivateProfileIntA("Thugbot", "Peek", 1, path);
+    g_hybridDriving=GetPrivateProfileIntA("Thugbot","HybridDriving",1,path)!=0;
     g_hotwireDriving=GetPrivateProfileIntA("Thugbot","HotwireDriving",1,path)!=0;
     g_hotwireTrace=GetPrivateProfileIntA("Thugbot","HotwireTrace",0,path)!=0;
     g_set.vehicles = GetPrivateProfileIntA("Thugbot", "Vehicles", 0, path);
@@ -93,6 +94,7 @@ static void settings_load(void)
     g_spawnSeatPctIni = GetPrivateProfileIntA("Thugbot", "SpawnInVehiclePercent", 0, path);
     GetPrivateProfileStringA("Thugbot", "MgDamageScale", "2", v, sizeof v, path); g_mgScale = fmaxf(0, fminf(10, (float)atof(v)));
     g_vehDmgHumansPct = GetPrivateProfileIntA("Thugbot", "VehicleDamageToHumans", 100, path); if (g_vehDmgHumansPct < 0) g_vehDmgHumansPct = 0; if (g_vehDmgHumansPct > 400) g_vehDmgHumansPct = 400;
+    H->log("settings: hybrid driving %d, Hotwire driving %d",g_hybridDriving,g_hotwireDriving);
     H->log("settings: ThugBot 0.5, bot vehicle guns x%.2f, damage from bots' vehicles to people %d%%, aim learning %s (max skill %.2f), heli port %s, heli mode %d", g_mgScale, g_vehDmgHumansPct, g_aimLearn ? "on" : "off", g_aimLearnMax, THUGBOT_HELI_PORT ? "built in" : "off by default", g_heliMode);
     variedBots=GetPrivateProfileIntA("Thugbot","BotPersonalities",1,path)!=0;
     H->log("settings: %s - difficulty %s, aggression %d, defend share %.2f, combat %s, peek %s, vehicles %s, supplies %s", path, kProfileNames[g_set.difficulty],
@@ -433,7 +435,9 @@ static int clear_line(const float *a, const float *b)
 static int sees(const float *eye, const float *tp)
 {
     float chest[3] = { tp[0], tp[1] + 1.2f, tp[2] }, head[3] = { tp[0], tp[1] + 1.6f, tp[2] };
-    return clear_line(eye, chest) ? 1 : clear_line(eye, head) ? 2 : 0;
+    // Character bodies are excluded from these rays. The target can
+    // stand flush against a partition, so never forgive the final 60 cm.
+    return !ray_cast(eye,chest,NULL,NULL)?1:!ray_cast(eye,head,NULL,NULL)?2:0;
 }
 
 #include "infantry_tactics.inc"
@@ -719,16 +723,22 @@ static void aim_at(Bot *b, Fight *f, void *soldier, void *enemySoldier, float d,
     } else { *pitchErr = 0; b->pitch = 0; }
 }
 
-static void fire_control(Bot *b, Fight *f, float d, float yawErr, float pitchErr, int locked)
+static void fire_control(Bot *b, Fight *f, float d, float yawErr, float pitchErr, void *soldier, void *enemy)
 {
     ULONGLONG t = now_ms();
     const Profile *skill=bot_skill((int)(f-g_fight));
-    if (locked || d > skill->engageRange || t - f->firstSeenAt < (ULONGLONG)(skill->reaction * 1000)) return;
+    if (!soldier || !enemy || (b->buttons&BTN_MELEE) || d > skill->engageRange || t - f->firstSeenAt < (ULONGLONG)(skill->reaction * 1000)) return;
     float margin = skill->aimMargin * (d < 12 ? 2.0f : 1.0f);
     // (yaw allowance 2.5x margin = 1 m: at 30 m+ most of those shots missed a 0.5 m wide body - 1.7 hits per 100 frames)
     float yawK = d < 12 ? 2.5f : d < 30 ? 1.6f : 1.0f, pitchK = d < 12 ? 4.0f : 2.0f;
     if (fabsf(yawErr) * fmaxf(d, 1) > margin * yawK || fabsf(pitchErr) * fmaxf(d, 1) > margin * pitchK) { f->burstEnd = 0; return; }
     if (t < f->pauseEnd) return;
+    const float *p=soldier_pos(soldier),*q=soldier_pos(enemy);
+    float muzzle=(b->buttons&BTN_CROUCH)?.95f:1.4f;
+    if(!infantry_attack_clear(ray_cast,p,q,f->aimH>0?f->aimH:1.15f,muzzle) ||
+       !barrel_clear(ray_cast,p,soldier_yaw(soldier),view_elevation(soldier),muzzle,d)){
+        f->burstEnd=0;f->pauseEnd=t+120;return;
+    }
     { AimLearn *sal = al_soldier(); if (!f->burstEnd) f->burstMul = sal ? sal->b[al_band(d)].v[3] : 1; }
     if (!f->burstEnd) { if (f->supplyBursts < 1000) f->supplyBursts++; f->burstEnd = t + (ULONGLONG)(skill->burstMs * f->burstMul * (d > 60 ? 0.5f : 1.0f)); g_cStats[0]++; }
     if (t < f->burstEnd) {
@@ -741,13 +751,16 @@ static void fire_control(Bot *b, Fight *f, float d, float yawErr, float pitchErr
     f->pauseEnd = t + (t<f->supportUntil ? skill->pauseMs*2/3 : skill->pauseMs) + (d > 60 ? 150 : 0);
 }
 
-static void close_moves(int i, Bot *b, Fight *f, float d, const float *p, const float *q)
+static void close_moves(int i, Bot *b, Fight *f, float d, const float *p, const float *q,void *soldier)
 {
     ULONGLONG t = now_ms();
-    (void)p; (void)q;
     if (g_set.aggression == 2 && d < 7) {   // push in, knife at arm's length
         b->fwd = 0.8f; b->strafe = 0;
-        if (d < 2.0f) b->buttons |= BTN_MELEE;
+        if(!infantry_attack_clear(ray_cast,p,q,1.1f,1.1f)){b->fwd=0;return;}
+        float yaw=soldier_yaw(soldier);
+        if(d<1.8f && fabsf(p[1]-q[1])<1.1f &&
+           fabsf(wrap_pi(atan2f(q[0]-p[0],q[2]-p[2])-yaw))<.5f &&
+           barrel_clear(ray_cast,p,yaw,0,1.1f,d))b->buttons|=BTN_MELEE;
         return;
     }
     b->fwd = d < 4 ? -0.4f : 0;
@@ -1126,7 +1139,7 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
             float ye,pe;
             b->buttons&=~(BTN_CROUCH|BTN_SPRINT);
             aim_at(b,f,soldier,es,d,&ye,&pe);
-            fire_control(b,f,d,ye,pe,0);
+            fire_control(b,f,d,ye,pe,soldier,es);
             if (b->buttons&BTN_FIRE) f->firedPeek=t;
             b->enemy=enemy;
         }
@@ -1185,7 +1198,7 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
         b->enemy = enemy;
         float ye, pe;
         aim_at(b, f, soldier, es, d, &ye, &pe);
-        fire_control(b, f, d, ye, pe, 0);
+        fire_control(b, f, d, ye, pe, soldier, es);
         return;
     }
 
@@ -1200,7 +1213,7 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
         b->fwd=b->strafe=0; b->buttons&=~BTN_SPRINT;
         b->why="covering squad advance";
     }
-    else if (d <= bot_skill(i)->advanceStop) close_moves(i, b, f, d, p, q);
+    else if (d <= bot_skill(i)->advanceStop) close_moves(i,b,f,d,p,q,soldier);
     else {
         b->fwd *= 0.9f; b->strafe *= 0.9f;   // walking the route while shooting (the tester 2026-10-26: "make them use routes while still fighting" - was 0.75)
         // Under fire at range: side-step while shooting back (a standing target is an easy one).
@@ -1238,7 +1251,7 @@ static void combat_tick_inner(int i, Bot *b, void *soldier, int team)
         b->buttons |= BTN_ZOOM; b->buttons &= ~BTN_SPRINT;
         if (d > bot_skill(i)->advanceStop) { b->fwd *= 0.85f; if (!(justHit || t - f->hurtAt < 2500)) b->strafe *= 0.85f; }   // (0.7 until 2026-10-26: with 0.75 above, bots fighting crawled along their routes at half speed)
     }
-    fire_control(b, f, d, ye, pe, 0);
+    fire_control(b, f, d, ye, pe, soldier, es);
     if (t<f->supportUntil && !support_lane(p,q,g_bot[f->partner].lastPos)) b->buttons&=~BTN_FIRE;
     if (ducking) b->buttons &= ~(BTN_FIRE | BTN_ZOOM);   // (down behind the cover: not shooting into it)
     grenade_consider(i, b, f, soldier, team, 1);

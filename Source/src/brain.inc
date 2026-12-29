@@ -32,7 +32,7 @@ typedef struct Bot {
     float doorNear[3],doorFar[3],doorStance[3],doorPath[20*3]; int doorPathN,doorWp,doorRouted,doorReturning,doorRetry;
     ULONGLONG openingCheck, openingUntil, crossedUntil, brFacingAt;
     float openingNear[3], openingFar[3], crossedAt[3]; int openingIn,doorCross;
-    int brStage;                    // breaching a panel: 0 no, 1 E (door), 2 knife, 3 shots
+    int brStage;                    // breaching a panel: 0 no, 1 E (door), 2 single strike on learned glass
     int brShut;                     // stage 1: still shut after the first E
     ULONGLONG brAt, brNext;         // stage start; no new breach before brNext
     float brHit[3], brFrom[3], brDir[2];
@@ -59,7 +59,7 @@ typedef struct Bot {
     ULONGLONG jobRideUntil, jobWalkUntil;
     void *takeVeh;   // the vehicle takingAt belongs to (0.4.3: the 12 s ran on across vehicles)   // a helicopter above it (on a roof) it is walking to
     ULONGLONG seatedSince, seatedStillSince;   // standing still inside a known car (a passenger seat); the car stopped too
-    ULONGLONG scrapeAt, trailRetryAt; float scrapePos[3];
+    ULONGLONG scrapeAt, trailRetryAt, wallProbeAt; float scrapePos[3];
     float wallContact[3],retreat[3];
     ULONGLONG contactAt,retreatUntil,queueSince;
     ULONGLONG slowSince, slideUntil; float bypass[3], bypassGoal[3]; int slides;   // scraping along a wall
@@ -75,6 +75,7 @@ typedef struct Bot {
     int alive;
     float lastPos[3];
     unsigned seed;
+    int recoveryAllowed; // ordinary approach or route wait, excluding scripted interactions
     int onFootRoute;                 // the final movement inputs came from an ordinary foot route
     int inVehicle;                  // seated in a vehicle this frame (reverse / brake input allowed)
     ULONGLONG poolSince, poolCool, poolOutAt; int poolWet, poolLoops; float poolRim[3], poolBest, poolOutPos[3], poolOutRim[3];   // in a pool, heading for the rim to climb out
@@ -82,7 +83,7 @@ typedef struct Bot {
     int heliPilot;                  // flying a helicopter this frame: core.c's hook owns pitch, yaw and roll
     float roll, yawIn, throttleIn;  // extra analog inputs through the input hook (EIARoll, EIAYaw): aircraft
     // explore (no real progress for 12 s): walking an open direction picked by rays
-    ULONGLONG progAt, exploreUntil, exploreBlockedAt; float progPos[3], exploreDir, exploreFrom[3], tried[3]; int exploreN, triedN;
+    ULONGLONG progAt, exploreUntil; float progPos[3], exploreDir, exploreFrom[3], tried[3]; int exploreN, triedN;
     int objRoute;                   // the target is an objective (CTF base / flag): plan with known routes like a flag
     int lroute;                     // the learned route it took for its target (human_routes.inc), -1 none
     ULONGLONG spaceAt, spaceFloorAt; float spacePush; int spaceAhead, spaceHeld, spaceFloorOk;   // (unused since the spacing steer came out)
@@ -313,8 +314,10 @@ static int radio_line(Bot *b,const char *message)
 }
 static void team_reset(void);
 static void targets_reset(void);
+static void reset_human_traversal(void);
 static void brain_level_reset(void)
 {
+    reset_human_traversal();
     team_reset();
     targets_reset();
     memset(radioSpeakerAfter,0,sizeof radioSpeakerAfter);memset(radioTacticalAfter,0,sizeof radioTacticalAfter);
@@ -385,6 +388,8 @@ static void learn_block_bad(void)
     if (!g_learnBlocked) g_learnBlocked = -1;   // done, nothing to block
 }
 
+#include "route_progress.inc"
+static ULONGLONG gridRetryAt;
 static void nav_start(void)
 {
     g_stairPass = 0;   // a new or loaded grid gets the staircase re-check
@@ -399,6 +404,10 @@ static void nav_start(void)
         !strcmp(g_levelKey,"mp_hills_Hostage0") || !strcmp(g_levelKey,"xp3_traindodge_Hostage0") ||
         !strcmp(g_levelKey,"mp_desert05_Hostage0")) ? 1.0f : 2.0f;
     g_nav = nav_load(path);
+    if (g_nav && !grid_has_routes(g_nav)) {
+        H->log("nav: ignoring disconnected grid %s",path);
+        nav_free(g_nav); g_nav=NULL;
+    }
     if(g_nav && g_nav->cell>spacing+.01f){
         H->log("nav: rebuilding %s at %.1fm for narrow stairs",path,spacing);
         nav_free(g_nav);g_nav=NULL;
@@ -468,10 +477,21 @@ static int g_shed, g_shedOn=1;
 
 static void nav_tick(void)
 {
-    if (!g_nav) { nav_start(); return; }
+    if (!g_nav) { if (now_ms()>=gridRetryAt) nav_start(); return; }
     if (g_navBuilding) {
         int phase = g_nav->phase;
-        if (nav_build_step(g_nav, ray_cast, 4000, 4.0)) {   // (4000 rays / 4 ms a frame, was 12000 / 7: earlier development code measured 30 ms slices - hitches while a grid builds, the tester 2026-11-12)
+        // Physics queries stay on the simulation thread. Take spare time
+        // only during bot-only rounds and back off on frame pressure.
+        int human=0;
+        for(int j=0;j<g_playerCount && !human;j++) human=!is_bot_player(g_players[j]);
+        int ms=grid_build_budget(human,work.pressure);
+        if (nav_build_step(g_nav,ray_cast,ms*1100,(double)ms)) {
+            if (!grid_has_routes(g_nav)) {
+                H->log("nav: discarded empty scan for %s, waiting for physics",g_levelKey);
+                nav_cancel_paths();nav_free(g_nav);g_nav=NULL;g_navBuilding=0;
+                gridRetryAt=now_ms()+2000;
+                return;
+            }
             g_navBuilding = 0;
             char path[160], learn[160];
             brain_paths(path, sizeof path, learn, sizeof learn);
@@ -547,6 +567,8 @@ static int tdm_mode(void)
     return mode && !_stricmp(mode+1,"TeamDeathMatch0");
 }
 
+#include "ride_choice.inc"
+
 static void choose_target(int i, Bot *b, int team, const float *pos)
 {
     if (objective_target(i, b, team, pos)) return;   // [combat.inc hook] roles, cover and chase (objectives.inc)
@@ -601,6 +623,7 @@ static void choose_target(int i, Bot *b, int team, const float *pos)
 }
 
 // ---- combat: face the nearest enemy in sight (60 m, chest-to-chest ray) and fire ----
+#include "infantry_clearance.inc"
 static void engage(int i, Bot *b, void *soldier, int team)
 {
     (void)i;
@@ -620,7 +643,7 @@ static void engage(int i, Bot *b, void *soldier, int team)
         const float *q = soldier_pos(s);
         float a[3] = { p[0], p[1] + 1.4f, p[2] }, e[3] = { q[0], q[1] + 1.2f, q[2] }, hit[3];
         // Line of sight: the ray ignores characters, so any hit short of the enemy is a wall in the way.
-        if (ray_cast(a, e, hit, NULL) && dist2d(a, hit) < d - 0.8f) { g_seenBlocked++; continue; }
+        if (ray_cast(a, e, hit, NULL)) { g_seenBlocked++; continue; }
         best = d; pick = s;
     }
     if (!pick) return;
@@ -630,13 +653,14 @@ static void engage(int i, Bot *b, void *soldier, int team)
     b->turn = turn_input(soldier_yaw(soldier), want, 3.0f);
     if (best < 25) b->fwd = 0.3f;        // close: slow down and shoot
     // Fire in bursts when roughly on target (pulsed: semi-automatic weapons need the trigger released between shots).
-    if (fabsf(err) < 0.12f && ((H->frame / 3) & 1)) b->buttons |= BTN_FIRE;
+    if (fabsf(err) < 0.12f && ((H->frame / 3) & 1) &&
+        barrel_clear(ray_cast,p,soldier_yaw(soldier),0,1.4f,best)) b->buttons |= BTN_FIRE;
 }
 
 // ---- doors and glass ----
 #define MAX_BREACH 4096
 // 'o' opens with E, 'b' breaks (knife / shots), 'n' stays shut (two failed tries), '?' failed once (not saved)
-typedef struct Breach { float p[3]; char kind; unsigned char fails; ULONGLONG openedAt; } Breach;   // openedAt: run time, not saved
+typedef struct Breach { float p[3]; char kind; unsigned char fails; ULONGLONG openedAt,retryAt; } Breach;   // openedAt: run time, not saved
 static Breach g_breach[MAX_BREACH];
 static int g_breachN, g_breachLoaded;
 static unsigned g_breachTried, g_breachOpened, g_breachBroken;
@@ -662,7 +686,7 @@ static void breach_load(void)
     FILE *f = fopen(path, "r");
     if (!f) return;
     while (fgets(line, sizeof line, f) && g_breachN < MAX_BREACH) {
-        Breach *e = &g_breach[g_breachN];
+        Breach *e = &g_breach[g_breachN];memset(e,0,sizeof *e);
         if (sscanf(line, " %c %f %f %f", &e->kind, &e->p[0], &e->p[1], &e->p[2]) == 4) g_breachN++;
     }
     fclose(f);
@@ -732,7 +756,7 @@ static void breach_learn(const float *p, char kind)
         g_breach[k].kind = kind;
         if (kind == 'n') fence_cut_at(g_breach[k].p, "written off");
     } else if (g_breachN < MAX_BREACH) {
-        k = g_breachN++;
+        k = g_breachN++;memset(g_breach+k,0,sizeof *g_breach);
         memcpy(g_breach[k].p, p, 12); g_breach[k].kind = kind == 'n' ? '?' : kind; g_breach[k].fails = kind == 'n';
         if (kind == 'n') return;
     } else return;
@@ -873,7 +897,20 @@ static void doors_dump(void)
 
 #include "survey.inc"
 
-// A thin panel across the way to `aim`: start trying it (E, then the knife, then shots). Checked every 250 ms per bot.
+// Use an unknown door. Only a previously broken pane at this exact
+// location can receive one melee input, shared cooldown across bots.
+static int try_pane(const float *pos,float yaw,ULONGLONG t)
+{
+    float a[]={pos[0],pos[1]+1.2f,pos[2]},b[]={a[0]+1.6f*sinf(yaw),a[1],a[2]+1.6f*cosf(yaw)},hit[3];
+    if(!ray_cast(a,b,hit,NULL))return 0;
+    int k=breach_find(hit,.55f);
+    if(k<0)return 0;
+    const float *pane=g_breach[k].p;
+    float facing=wrap_pi(atan2f(pane[0]-pos[0],pane[2]-pos[2])-yaw);
+    if(!confirmed_pane(g_breach[k].kind,dist2d(pos,hit),facing,g_breach[k].retryAt,t))return 0;
+    g_breach[k].retryAt=t+30000;
+    return 1;
+}
 static int indexed_panel(const float *hit);
 static int breach_start(Bot *b, const float *pos, const float *aim, ULONGLONG t)
 {
@@ -892,7 +929,7 @@ static int breach_start(Bot *b, const float *pos, const float *aim, ULONGLONG t)
     if (!panel_dir(pos, dx, dz, fminf(1.8f, dl + 0.5f), h, a)) return 0;
     if (indexed_panel(h)) return 0;
     int k = breach_find(h, 1.2f);
-    if (k >= 0 && g_breach[k].kind == 'n') return 0;
+    if (k >= 0 && (g_breach[k].kind == 'n' || t<g_breach[k].retryAt)) return 0;
     // Opened in the last 10 s (a door still swinging, or one whose open leaf the ray meets): pressing E would shut it.
     if (k >= 0 && g_breach[k].openedAt && t - g_breach[k].openedAt < 10000) { b->brNext = t + 1000; return 0; }
     int cls = panel_class_of_last_hit();
@@ -902,7 +939,8 @@ static int breach_start(Bot *b, const float *pos, const float *aim, ULONGLONG t)
     // Someone else is already opening this door: wait for them (two E presses cancel each other out).
     for (int o = 0; o < MAX_BOTS; o++)
         if (&g_bot[o] != b && g_bot[o].brStage && dist2d(g_bot[o].brHit, h) < 1.5f && fabsf(g_bot[o].brHit[1] - h[1]) < 1.5f) { b->brNext = t + 600; return 0; }
-    b->brStage = k >= 0 && g_breach[k].kind == 'b' ? 2 : 1;   // a known pane: straight to the knife (by body class it was wrong: "glass" classes are walls too)
+    int pane=breach_find(h,.55f);
+    b->brStage = pane>=0 && g_breach[pane].kind=='b' ? 2 : 1;
     b->brShut = 1; b->brFacingAt = t;
     b->brAt = t;
     memcpy(b->brHit, h, 12); memcpy(b->brFrom, a, 12);
@@ -925,7 +963,8 @@ static int breach_is_clear(const Bot *b)
 }
 static void breach_tick(Bot *b, void *soldier, ULONGLONG t)
 {
-    static const ULONGLONG kStageMs[4] = { 0, 2600, 1600, 900 };
+    static const ULONGLONG kStageMs[3] = { 0, 2600, 650 };
+    b->buttons&=~(BTN_FIRE|BTN_MELEE|BTN_SPRINT);
     float want = atan2f(b->brDir[0], b->brDir[1]);
     // Still shut after two presses: some doors open from a keypad on the wall beside them - face 35 degrees to one
     // side, press E, then the other side (1.1 - 2.5 s into the E stage).
@@ -942,7 +981,6 @@ static void breach_tick(Bot *b, void *soldier, ULONGLONG t)
     b->fwd = b->brStage == 1 ? 0.25f : 0;   // lean on a door (some swing open when pushed)
     b->strafe = 0;
     b->pitch = 0;
-    unsigned phase = (unsigned)((t - b->brAt) / 120);
     // E: one press (held 250 ms); a second one after 800 ms only if the door is still shut. Tapping on (as before) shut
     // the door again as soon as it had opened.
     ULONGLONG el = t - b->brAt;
@@ -952,25 +990,33 @@ static void breach_tick(Bot *b, void *soldier, ULONGLONG t)
         b->brShut = !breach_is_clear(b);
         if (!b->brShut) el = kStageMs[1];   // go straight to the result below
     }
-    if (b->brStage == 1 && el >= kStageMs[1]) b->brAt = t - kStageMs[1];
-    if (b->brStage == 2 && (phase % 4) == 0) b->buttons |= BTN_MELEE;
-    if (b->brStage == 3 && (phase & 1)) b->buttons |= BTN_FIRE;
-    if (t - b->brAt < kStageMs[b->brStage]) return;
+
+    if (b->brStage==2 && b->brShut && el<240 &&
+        fabsf(wrap_pi(want-soldier_yaw(soldier)))<.32f){
+        if(try_pane(soldier_pos(soldier),soldier_yaw(soldier),t))b->buttons|=BTN_MELEE;
+        b->brShut=0;
+    }
+    if (el < kStageMs[b->brStage]) return;
     if (breach_is_clear(b)) {
         breach_learn(b->brHit, b->brStage == 1 ? 'o' : 'b');
         { int k = breach_find(b->brHit, 1.2f); if (k >= 0) g_breach[k].openedAt = t; }
         if (b->brStage == 1) g_breachOpened++; else g_breachBroken++;
         if (b->brClass >= 0) { if (b->brStage == 1) g_panelClass[b->brClass].opened++; else g_panelClass[b->brClass].broken++; }
-        H->log("breach: %s got through (%s) - body vt %#llx", (char *)b->player + OFF_PLAYER_NAME, b->brStage == 1 ? "door opened" : b->brStage == 2 ? "knifed" : "shot",
+        H->log("breach: %s got through (%s) - body vt %#llx", (char *)b->player + OFF_PLAYER_NAME, b->brStage == 1 ? "door opened" : "knifed",
                (unsigned long long)(b->brClass >= 0 ? g_panelClass[b->brClass].vt : 0));
         b->brStage = 0; b->brNext = t + 2000;
         return;
     }
-    if (b->brStage < 3) { b->brStage++; b->brAt = b->brFacingAt = t; return; }
     if (b->brClass >= 0) g_panelClass[b->brClass].failed++;
     breach_learn(b->brHit, 'n');
-    if (g_nav && !g_navBuilding) nav_block_towards(g_nav, b->brFrom[0], b->brFrom[1] - 1.2f, b->brFrom[2], b->brHit[0], b->brHit[2]);
-    b->brStage = 0; b->openingUntil = 0; b->brNext = t + 1200; b->npts = 0; b->planAt = 0;
+    int k=breach_find(b->brHit,1.2f);
+    if(k>=0)g_breach[k].retryAt=t+30000;
+    int i=(int)(b-g_bot);
+    float obstacle[]={b->brHit[0],b->brFrom[1]-1.2f,b->brHit[2]};
+    if(g_nav && !g_navBuilding)nav_walk_loop(i,g_nav,obstacle);
+    nav_cancel_path(i);b->fixedDetourUntil=t+5500;
+    b->brStage=0;b->openingUntil=0;b->brNext=t+1200;b->npts=b->wp=0;b->planAt=0;
+    b->fwd=b->strafe=0;
 }
 
 // [combat.inc hook]
@@ -993,6 +1039,7 @@ static int foot_connector(const float *a, const float *b)
     return (nav_segment_clear(ray_cast, a, b) && floor_continuous(a, b)) || nav_stair_clear(ray_cast,a,b);
 }
 static void resume_drop(int i);
+#include "passage_runtime.inc"
 #include "door_index.inc"
 
 // A slow uphill stride alone is insufficient evidence of a wall.
@@ -1064,7 +1111,7 @@ static const float *foot_passing_room(int i,Bot *b,int team,const float *pos,con
 
 // Only commit to a sidestep if it connects back to the route. Sample
 // ground and full body clearance on both legs, including the inside corner.
-static int walk_bypass(const float *pos,const float *goal,float *via)
+static int walk_bypass(void *soldier,const float *pos,const float *goal,float *via)
 {
     float d=dist2d(pos,goal);
     if(d<.6f || d>10 || fabsf(pos[1]-goal[1])>1.1f)return 0;
@@ -1072,8 +1119,8 @@ static int walk_bypass(const float *pos,const float *goal,float *via)
     float best=1e6f;
     for(int k=0;k<3;k++)for(int side=-1;side<=1;side+=2){
         float q[3],r=1.1f+.65f*k;
-        if(!walk_side(pos,yaw+side*(k==1?1.48f:1.02f),r,q) ||
-           fabsf(q[1]-pos[1])>.48f || !door_walk(q,goal))continue;
+        if(!crowd_landing(soldier,pos,yaw+side*(k==1?1.48f:1.02f),r,q) ||
+           !door_walk(q,goal) || (tdm_mode() && (!tdm_segment_inside(pos,q) || !tdm_segment_inside(q,goal))))continue;
         float cost=r+dist2d(q,goal);
         if(cost<best){best=cost;memcpy(via,q,12);}
     }
@@ -1188,7 +1235,7 @@ static void runner_fire(int i,Bot *b,void *life,int team)
     if(fabsf(wrap_pi(atan2f(q[0]-p[0],q[2]-p[2])-soldier_yaw(life)))>.30f)return;
     float ye,pe;
     aim_at(b,f,life,enemy,d,&ye,&pe);
-    fire_control(b,f,d,ye,pe,0);
+    fire_control(b,f,d,ye,pe,life,enemy);
     if(b->buttons&BTN_FIRE)b->buttons&=~BTN_SPRINT;
 }
 #include "bank.inc"
@@ -1598,6 +1645,7 @@ static void plan(int i, Bot *b, const float *pos)
         nav_set_path_owner(i);
         b->npts=nav_find_path(g_nav,ray_cast,pos[0],pos[1],pos[2],b->target[0],b->target[1],b->target[2],b->path,BRAIN_PATH_MAX);
         nav_set_path_owner(-1);
+        if(!runner && !b->npts && !nav_last_deferred())change_entrance(b,pos,t);
         b->wp=0;b->planAt=t;memcpy(b->planTo,b->target,12);
         return;
     }
@@ -1693,6 +1741,10 @@ static void plan(int i, Bot *b, const float *pos)
     nav_set_path_owner(-1);
     if (deferred && runner) { g_planDeferAt[i]=t; memcpy(b->planTo,b->target,12); return; }
     if (deferred) { plan_stopgap(i, b, pos, t); return; }   // still planning: keep the old route, else a known one meanwhile
+    if(!runner && !n && change_entrance(b,pos,t)){
+        b->wp=b->npts=0;resume_drop(i);g_planDeferAt[i]=0;
+        return;
+    }
     if (!n && (strstr(nav_last_error(), "exhausted") || strstr(nav_last_error(), "limit"))) target_mark_dead(b->target);
     if (!n) {   // lost: a route a human player walked that gets us closer, if there is one
         int h = human_route_pick(pos, b->target, b->path, BRAIN_PATH_MAX);
@@ -1722,6 +1774,72 @@ static void plan(int i, Bot *b, const float *pos)
             if (d < best && fabsf(q[1] - pos[1]) < 2 && foot_connector(pos, q)) { best = d; b->wp = k; }
         }
     }
+}
+
+// Check the final travel direction, including strafing and sprint straightening.
+// A valid route can still be clipped by inertia, a crowd or a tight corner.
+static int avoid_foot_wall(int i,Bot *b,void *soldier,const float *pos,const float *aim,ULONGLONG t)
+{
+    if(!b->onFootRoute || t<b->wallProbeAt || t<b->pushUntil || b->doorCross ||
+       t<g_mx[i].vaultUntil || t<g_mx[i].runupUntil || b->action ||
+       (b->buttons&(BTN_JUMP|BTN_INTERACT|BTN_FIRE|BTN_CROUCH)) ||
+       fabsf(b->fwd)+fabsf(b->strafe)<.25f || !g_nav || g_navBuilding ||
+       nav_is_water(g_nav,pos[0],pos[1],pos[2]))return 0;
+    int sprint=(b->buttons&BTN_SPRINT)!=0;
+    b->wallProbeAt=t+(sprint?95:145)+(i%5)*7;
+    float gap=dist2d(pos,aim),reach=fminf(gap,sprint?2.25f:1.55f);
+    if(reach<.32f)return 0;
+    float yaw=soldier_yaw(soldier)+atan2f(b->strafe*g_strafeSign,b->fwd);
+    float end[]={pos[0]+sinf(yaw)*reach,pos[1],pos[2]+cosf(yaw)*reach},hit[3];
+    if(!nav_foot_wall(ray_cast,pos,end,.27f,hit) || vehicle_near(hit,1.6f) ||
+       crowded_at(pos,hit[0]-pos[0],hit[2]-pos[2]))return 0;
+    float chest[]={hit[0],hit[1]+1.1f,hit[2]};
+    int panel=breach_find(chest,1.2f);
+    if(indexed_panel(chest) || (panel>=0 && g_breach[panel].kind=='o'))return 0;
+    b->buttons&=~BTN_SPRINT;
+    b->slowSince=b->slideUntil=0;
+    // If only the sprint or side nudge aimed at the wall, restore the route.
+    float want=atan2f(aim[0]-pos[0],aim[2]-pos[2]);
+    if(fabsf(wrap_pi(want-yaw))>.08f && gap<12 && door_walk(pos,aim)){
+        b->sideNudge=0;
+        steer_towards(b,soldier,aim);
+        return 1;
+    }
+    int repeat=b->scrapeAt && t-b->scrapeAt<6500 && dist2d(pos,b->scrapePos)<2.5f &&
+               fabsf(pos[1]-b->scrapePos[1])<1;
+    memcpy(b->scrapePos,pos,12);b->scrapeAt=t;
+    if(!repeat && walk_bypass(soldier,pos,aim,b->bypass)){
+        memcpy(b->bypassGoal,aim,12);b->slideUntil=t+1400;
+        steer_towards(b,soldier,b->bypass);
+        b->why="rounding a blocked corner";
+    }else{
+        // Reject the old result before requesting another. Check the local
+        // edges with physics during this bot's next search, even on long legs.
+        nav_walk_loop(i,g_nav,hit);
+        bank_clear_plan(i,b);
+        b->fixedDetourUntil=t+9000;
+        b->directAt=b->waitDirAt=g_planDeferAt[i]=0;g_stopgapRoute[i]=0;
+        b->fwd=b->strafe=b->turn=0;
+        b->why="replanning before a wall";
+        if(repeat || dist2d(pos,hit)<.95f){
+            // Step away from contact before starting another route here.
+            int first=(i&1)?1:-1;
+            for(int k=0;k<5;k++){
+                float a=yaw+first*(k%2?-1:1)*(k<2?1.95f:k<4?2.55f:3.14159f);
+                float step[3];
+                if(!crowd_landing(soldier,pos,a,1.85f,step) ||
+                   (tdm_mode() && !tdm_segment_inside(pos,step)))continue;
+                memcpy(b->retreat,step,12);b->retreatUntil=t+1350;
+                steer_towards(b,soldier,step);b->why="stepping clear of a wall";
+                break;
+            }
+        }
+    }
+    b->progressAt=t;memcpy(b->progressPos,pos,12);
+    static unsigned reports;
+    if(reports++<60)H->log("wall guard: %s at %.1f %.1f %.1f, contact %.2f m - %s",
+        (char*)b->player+OFF_PLAYER_NAME,pos[0],pos[1],pos[2],dist2d(pos,hit),b->why);
+    return 1;
 }
 
 static void steer_towards(Bot *b, void *soldier, const float *to)
@@ -1764,11 +1882,14 @@ static void steer_towards(Bot *b, void *soldier, const float *to)
     }
 }
 
+#include "beat_yard.inc"
+#include "alcatraz_runtime.inc"
+
 static void bot_think(int i)
 {
     Bot *b = &g_bot[i];
     void *player = H->bots[i];
-    b->onFootRoute=0;
+    b->recoveryAllowed=b->onFootRoute=0;
     skill_update(i,player?(char*)player+OFF_PLAYER_NAME:NULL,g_set.difficulty,variedBots);
     if (b->player != player) { botOutcome[i]=NULL;botOutcomeAt[i]=0;memset(b, 0, sizeof *b); b->player = player; b->targetFlag = -1; b->lroute = -1; b->stuckSpot = -1; b->seed = (unsigned)(uintptr_t)player >> 4; }
     {   // in a vehicle: drive.inc
@@ -1789,7 +1910,7 @@ static void bot_think(int i)
     if (!soldier) {
         if(b->alive){bank_loss(i,t);jobs_drop(i,b,t);}
         if (b->alive && g_learn) bl_note_death(g_learn, b->lastPos);
-        b->trailRetryAt = b->scrapeAt = b->slowSince = b->slideUntil = 0;
+        b->wallProbeAt = b->trailRetryAt = b->scrapeAt = b->slowSince = b->slideUntil = 0;
         b->doorId=0;b->doorCheck=b->fixedDetourUntil=0;
         b->pursuitTarget=NULL;b->pursuitUntil=0;
         b->jobCar=NULL;b->jobRideUntil=b->jobWalkUntil=0;
@@ -1833,6 +1954,7 @@ static void bot_think(int i)
     }
 
 
+    if(beatExit[i].jumping && beat_exit_tick(i,b,soldier,pos,team,t))return;
     // Combat, route search and breach animations can skip the interaction
     // tick. Observe the crossing on the movement tick while still nearby.
     if(b->doorId>0 && b->doorId<=mapDoorCount && b->doorRetry==2 && b->doorPressed){
@@ -1906,6 +2028,7 @@ static void bot_think(int i)
     if(!job)choose_target(i, b, team, pos);
     if (b->target[0] == 0 && b->target[2] == 0) { b->fwd = b->strafe = b->turn = 0; return; }
 
+    if(!job && !extra && beat_exit_tick(i,b,soldier,pos,team,t))return;
     bot_trail_tick(i, b, pos, t);   // learning mode: its own trips become routes
     // Watchdog: alive, not fighting, but within 5 m of where it was 25 s ago (and not holding a flag): it is doing
     // nothing useful. Forget its route and send it to another flag for a while.
@@ -1978,7 +2101,7 @@ static void bot_think(int i)
         static unsigned logged;
         if (best > -1e9f) {
             b->tried[b->triedN++ % 3] = b->exploreDir;
-            b->exploreUntil = t + 2500; b->exploreN++; b->exploreBlockedAt = 0;
+            b->exploreUntil = t + 2500; b->exploreN++;
             if (logged++ < 40) H->log("explore: %s no progress 12 s at %.0f %.0f %.0f - walks the open way %.0f deg off its target (go %d)", (char *)player + OFF_PLAYER_NAME,
                                       pos[0], pos[1], pos[2], fabsf(wrap_pi(b->exploreDir - want)) * 57.3f, b->exploreN);
         } else if (logged++ < 40) H->log("explore: %s boxed in at %.0f %.0f %.0f - no open way", (char *)player + OFF_PLAYER_NAME, pos[0], pos[1], pos[2]);
@@ -1996,16 +2119,11 @@ static void bot_think(int i)
             b->turn = turn_input(soldier_yaw(soldier), b->exploreDir, 3.0f);
             b->fwd = fabsf(wrap_pi(b->exploreDir - soldier_yaw(soldier))) < 0.6f ? 1.0f : 0.2f; b->strafe = 0;
             float aimPt[3] = { pos[0] + sinf(b->exploreDir) * 3, pos[1], pos[2] + cosf(b->exploreDir) * 3 };
-            {   // something right in front at chest height: E (a door), then the knife (glass)
-                float c0[3] = { pos[0], pos[1] + 1.3f, pos[2] }, c1[3] = { pos[0] + sinf(b->exploreDir) * 1.0f, c0[1], pos[2] + cosf(b->exploreDir) * 1.0f };
-                float hb[3];
-                int blocked = ray_cast(c0, c1, hb, NULL);
-                int known = blocked ? breach_find(hb, 1.2f) : -1;
-                if (blocked && !indexed_panel(hb) && !(known >= 0 && g_breach[known].kind == 'n')) {
-                    if (!b->exploreBlockedAt) b->exploreBlockedAt = t;
-                    ULONGLONG e = t - b->exploreBlockedAt;
-                    if (e < 600) b->buttons |= BTN_INTERACT; else if (e < 1400 && (e / 200) % 2) b->buttons |= BTN_MELEE;
-                } else b->exploreBlockedAt = 0;
+            // Leave panel interactions to the verified door handler.
+            // Exploration must not turn an arbitrary chest hit into a knife attack.
+            if(nav_foot_wall(ray_cast,pos,next,0,NULL)){
+                b->exploreUntil=0;b->fwd=b->strafe=0;b->planAt=0;
+                return;
             }
             combat_tick(i, b, soldier, team);
             movement_tick(i, b, soldier, aimPt);   // vault what is in the way, sprint
@@ -2099,10 +2217,13 @@ static void bot_think(int i)
                 return;
             }
             if (dist2d(b->target, vp) > 2) {
-                if(!jobRide || dist2d(b->planTo,vp)>3)b->npts=0;
+                // The objective can be refreshed every tick. Keep the route
+                // to the same pickup until it actually moves.
+                if(dist2d(b->planTo,vp)>3 || fabsf(b->planTo[1]-vp[1])>2)b->npts=0;
                 memcpy(b->target,vp,12);
             }
-            if (dist2d(pos, vp) < 60.0f) b->buttons |= BTN_SPRINT;   // (runs to it)
+            b->buttons |= BTN_SPRINT;
+            b->why = "approaching vehicle";
             // (the tester 2026-11-07: "there are choppers on roofs, make bots route there - stairs inside the buildings, sometimes knife windows") The planner takes it there over the
             // grid and the learned routes (stairs, lifts and glass included). A helicopter 4 m+ above the bot: watched, below.
             if (vp[1] - pos[1] > 4.0f) { void *rv = vehicle_known_ptr(k); if (b->roofVeh != rv) { b->roofVeh = rv; b->roofSince = t; b->roofAt = 0; memcpy(b->roofPos, vp, 12); } }
@@ -2154,6 +2275,37 @@ static void bot_think(int i)
             b->buttons &= ~BTN_SPRINT;
             if(!b->brStage)b->why="replanning around a wall";
             return;
+        }
+    }
+    if(!job && !assisting && !courier && !b->enemy && !b->inVehicle &&
+       !b->takingAt && !b->brStage && !b->openingUntil && !b->doorCross &&
+       b->targetFlag>=0 && b->targetFlag<g_cpCount && !in_area(pos,&g_fi[b->targetFlag],.8f) &&
+       g_fight[i].state==CS_IDLE && g_nav && !g_navBuilding){
+        passage_watch(i,team,pos,t,b->spawnAt,roundStarted);
+        PassageWatch *w=passageTraffic+i;
+        // At most one extra saved-route lookup per frame. Retain the
+        // existing plan when no validated alternate is available.
+        static unsigned divertedFrame=~0u;
+        if(t>=w->inspect && !b->doorId && b->wp>=0 && b->wp<b->npts &&
+           t>=b->approachAfter && !on_stairs(b,pos) && divertedFrame!=H->frame){
+            w->inspect=t+450+i%7*20;
+            int jam=passage_ahead(i,H->botCount,pos,b->path+3*b->wp,b->npts-b->wp,t);
+            if(jam>=0){
+                divertedFrame=H->frame;
+                float *block=passageTraffic[jam].p;
+                int ri=-1;float alt[BRAIN_PATH_MAX*3];
+                int n=routes_pick_approach(pos,b->target,alt,BRAIN_PATH_MAX,&ri,b->route,block);
+                nav_walk_loop(i,g_nav,block);
+                if(n>1){
+                    nav_cancel_path(i);resume_drop(i);memcpy(b->path,alt,n*12);
+                    b->wp=0;b->npts=n;b->route=ri;b->lroute=-1;b->planAt=t;
+                    memcpy(b->planTo,b->target,12);
+                    b->approachAfter=t+14000;
+                }
+                w->inspect=t+5000;
+                static unsigned reports;
+                if(reports++<60)H->log("passage: slot %d sees queue ahead at %.1f %.1f %.1f, alternate %d",i,block[0],block[1],block[2],n>1);
+            }
         }
     }
     if (!b->doorId) plan(i, b, pos);
@@ -2211,6 +2363,14 @@ static void bot_think(int i)
         if(dist2d(pos,step)>=.75f || rise>=1.1f)break;
         // A landing directly overhead is still a different surface.
         if(rise>.55f && !foot_connector(pos,step))break;
+        // Keep the corner until the outgoing line opens. A 75 cm radius
+        // can advance a soldier to the far side of a narrow partition.
+        if(b->wp+1<b->npts && dist2d(pos,step)>.28f){
+            const float *next=step+3;
+            float scale=fminf(1,1.6f/fmaxf(.01f,dist2d(pos,next)));
+            float end[]={pos[0]+scale*(next[0]-pos[0]),pos[1],pos[2]+scale*(next[2]-pos[2])};
+            if(nav_foot_wall(ray_cast,pos,end,.27f,NULL) && door_walk(pos,step))break;
+        }
         b->wp++;
     }
     int recoveringLoop= t<walkHistory[i].cool;
@@ -2297,8 +2457,9 @@ static void bot_think(int i)
     float waitAim[3];
     // Walking speculatively while a search is pending changes its origin
     // and sends agents back underneath stacked goals. Await the path.
-    if (hold && t>=b->fixedDetourUntil && fabsf(pos[1]-b->target[1])<=1.25f &&
-        nav_path_state(i,NULL)==0 && dist2d(pos,b->target)>=12) {
+    if (hold && t>=b->fixedDetourUntil &&
+        wait_can_step(dist2d(pos,b->target),pos[1]-b->target[1],
+                      b->noRouteSince ? t-b->noRouteSince : 0,nav_path_state(i,NULL)!=0)) {
         if (t >= b->waitDirAt) {
             b->waitDirAt = t + 600;
             float best = -1e9f, want = atan2f(b->target[0] - pos[0], b->target[2] - pos[2]);
@@ -2325,6 +2486,8 @@ static void bot_think(int i)
         }
     }
     if (!b->doorId && !b->openingUntil && ladder_tick(i,b,soldier,pos,t)) { b->progressAt=b->progAt=t; return; }
+    if(!job && !assisting && !courier && !strcmp(g_levelKey,"xp4_alcatraz_TurfWarLarge0") &&
+       follow_flight(i,b,soldier,pos,t))return;
     if (lift_ride(b, soldier, pos, t, 0)) {
         b->brStage = 0;
         b->idleAt = b->progAt = b->progressAt = t;
@@ -2351,8 +2514,10 @@ static void bot_think(int i)
     }
     if (!hold && !assisting && !b->openingUntil && !b->brStage && b->wp<b->npts && g_fight[i].state==CS_IDLE && !on_stairs(b,pos))
         aim=foot_passing_room(i,b,team,pos,aim,t);
+    if(!hold && gradeLock && !assisting && !courier && !b->takingAt && !b->doorId &&
+       yield_passage(b,team,2,0,pos,aim,t))return;
     if(!hold && gradeLock && !assisting && !courier && !b->takingAt &&
-       !(b->buttons&BTN_INTERACT) && stair_queue(i,b,team,pos,aim,t))return;
+       t>=passage[i].bypass && !(b->buttons&BTN_INTERACT) && stair_queue(i,b,team,pos,aim,t))return;
     steer_towards(b, soldier, aim);
     if (pool_exit(b, soldier, pos, t)) { b->why = b->poolWet ? "climbing out of water" : "leaving a depression"; b->progressAt = t; memcpy(b->progressPos, pos, 12); return; }
     if (parachute_tick(i, b, soldier, pos, t)) { b->why = "approaching jump-off point"; b->progressAt = t; memcpy(b->progressPos, pos, 12); return; }   // off a roof / falling
@@ -2393,6 +2558,10 @@ static void bot_think(int i)
     b->onFootRoute = !hold && !assisting && !b->enemy && g_fight[i].state==CS_IDLE &&
         g_gear[i].kind==GS_NONE && !b->doorId && !b->openingUntil && !b->takingAt &&
         !b->brStage && !b->seatedSince;
+    b->recoveryAllowed=!job && !assisting && b->targetFlag>=0 &&
+        !b->takingAt && !b->doorCross && t>=b->retreatUntil && t>=b->unstickUntil &&
+        dist2d(pos,b->target)>4 && (hold || b->onFootRoute);
+    crossing_replay(i,b,soldier,pos,aim,t);
     movement_tick(i, b, soldier, aim);
     if(rush && b->onFootRoute && b->fwd>.55f && fabsf(b->turn)<.85f &&
        fabsf(b->strafe)<.65f && dist2d(pos,b->target)>3 &&
@@ -2484,6 +2653,7 @@ static void bot_think(int i)
         steer_towards(b,soldier,b->bypass); b->buttons&=~BTN_SPRINT;
         b->why="going around obstruction";
     }
+    else if (avoid_foot_wall(i,b,soldier,pos,aim,t)) return;
     else if (!hold && (fabsf(b->fwd)>.8f || fabsf(b->strafe)>.8f) &&
              !b->enemy && !b->doorId && !b->doorCross && !b->openingUntil &&
              !b->brStage && !b->takingAt && !(b->buttons&BTN_INTERACT) &&
@@ -2499,7 +2669,7 @@ static void bot_think(int i)
             int repeated = b->scrapeAt && t - b->scrapeAt < 10000 &&
                 dist2d(pos, b->scrapePos) < 2 && fabsf(pos[1] - b->scrapePos[1]) < 1;
             b->scrapeAt=t;memcpy(b->scrapePos,pos,12);b->slowSince=0;
-            int bypass=!repeated && walk_bypass(pos,aim,b->bypass);
+            int bypass=!repeated && walk_bypass(soldier,pos,aim,b->bypass);
             b->buttons&=~BTN_SPRINT;
             if(bypass){
                 memcpy(b->bypassGoal,aim,12);b->slideUntil=t+1250;
@@ -2834,7 +3004,7 @@ static void brain_tick(void)
         if (!frame_think(i,current->inVehicle || current->seatedSince || current->player!=H->bots[i],urgent)) {
             // Held rate inputs overshoot. Do not repeat a shot without a fresh sight check.
             current->turn=current->pitch=0;
-            current->buttons&=~BTN_FIRE;
+            current->buttons&=~(BTN_FIRE|BTN_MELEE);
             continue;
         }
         bot_think(i);

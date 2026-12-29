@@ -134,12 +134,13 @@ static void trial(const Route *r,DriveShape shape,int policy,float offset,float 
         float pursuit=clip(-2*shape.turnRadius*sinf(err)/fmaxf(1,dist2d(c.p,aim)),-1,1);
         if (!policy) command=drive_steer(err,last,c.steer,speed,tick ? dt : 0);
         else if (policy==1) command=pursuit;
+        else if (policy==4) command=drive_hybrid_steer(shape,err,last,dist2d(c.p,aim),speed,c.steer,tick?dt:0);
         else if (policy==3) command=hw_steer(shape,err,dist2d(c.p,aim),speed,c.steer,tick?dt:0);
         else if (tick%3==0) command=preview(r,leg,c,shape.turnRadius,pursuit,s);
         last=err;
         float bend, at;
         float limit=drive_bend_limit(c.p,r->p[leg],r->n-leg,speed,16,&bend,&at);
-        if (policy==3) limit=fminf(limit,hw_corner_limit(shape,err,dist2d(c.p,aim)));
+        if (policy==3 || policy==4) limit=fminf(limit,hw_corner_limit(shape,err,dist2d(c.p,aim)));
         if (fabsf(err)>1) limit=fminf(limit,6);
         float accel=speed>limit+1 ? -4 : speed>limit ? -.8f : 3;
         c.speed=clip(c.speed+dt*accel,0,17);
@@ -149,7 +150,7 @@ static void trial(const Route *r,DriveShape shape,int policy,float offset,float 
     stats->outside+=peak>4;
 }
 
-static Stats byRadius[3][4];
+static Stats byRadius[3][5];
 static int evaluate(const char *file)
 {
     FILE *f=fopen(file,"r");
@@ -157,8 +158,8 @@ static int evaluate(const char *file)
     static char line[65536];
     Route r;
     const char *cars[]={"SEDAN_CR_HW","UTILITY_VAN_HW","FUEL_TANKER_HW"};
-    const char *policies[]={"heading","pursuit","preview","patched"};
-    Stats results[3][4]={0};
+    const char *policies[]={"heading","pursuit","preview","patched","hybrid"};
+    Stats results[3][5]={0};
     int routes=0, number=0;
     while (fgets(line,sizeof line,f)) {
         number++;
@@ -170,7 +171,7 @@ static int evaluate(const char *file)
             printf("xy -1 %d %.2f %.2f 0\n",j,r.p[j][0],r.p[j][2]);
         routes++;
         for (int i=0;i<3;i++)
-            for (int k=0;k<4;k++)
+            for (int k=0;k<5;k++)
                 for (int j=-1;j<=1;j++)
                     for (int m=-1;m<=1;m++) {
                         Stats *a=&results[i][k], *b=&byRadius[m+1][k];
@@ -189,7 +190,7 @@ static int evaluate(const char *file)
     fclose(f);
     if (bad) return 1;
     printf("%s (%d routes)\n",file,routes);
-    for (int i=0;i<3;i++) for (int k=0;k<4;k++) {
+    for (int i=0;i<3;i++) for (int k=0;k<5;k++) {
         Stats a=results[i][k];
         printf("%-16s %-8s %d/%d complete, %d over 4m, mean peak %.2fm, completed mean %.2fs\n",
             cars[i],policies[k],a.done,a.trials,a.outside,a.sumPeak/a.trials,a.sumSeconds/fmax(1,a.done));
@@ -231,7 +232,7 @@ int main(int argc,char **argv)
         return selectedLine>0 ? evaluate(argv[3]) : 2;
     }
     for (int i=1;i<argc;i++) if (evaluate(argv[i])) return 1;
-    for (int j=0;j<3;j++) for (int k=0;k<4;k++) {
+    for (int j=0;j<3;j++) for (int k=0;k<5;k++) {
         const Stats *a=&byRadius[j][k];
         printf("Radius %d%%, policy %d: %d/%d complete, %d over 4m\n",
                80+20*j,k,a->done,a->trials,a->outside);

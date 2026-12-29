@@ -380,7 +380,7 @@ static int tower_steps(Bot *b,void *life,const float *p,const float *goal,ULONGL
             if(fabsf(wrap_pi(yaw-soldier_yaw(life)))<.45f && wait%950<425)
                 b->buttons|=BTN_INTERACT;
         }else if(wait>500 && (wait%1000)<370)b->buttons|=BTN_INTERACT;
-        if(wait>1900 && (wait%1000)>720)b->buttons|=BTN_MELEE;
+        if(wait>1900 && (wait%1000)>720 && try_pane(p,soldier_yaw(life),t))b->buttons|=BTN_MELEE;
         return 1;
     }
     if(side==3){
@@ -473,7 +473,7 @@ static int tower_lobby(int i,Bot *b,void *life,const float *p,const float *goal,
                 b->buttons|=BTN_JUMP|BTN_SPRINT;
                 b->action=PP_ACT_JUMP;
             }else if(k==2 || k==7 || g_mx[i].vaultUntil){
-                if(!movement_tick(i,b,life,q) && k==2 && wait>600 && wait%950>550)
+                if(!movement_tick(i,b,life,q) && k==2 && wait>600 && wait%950>550 && try_pane(p,soldier_yaw(life),t))
                     b->buttons|=BTN_MELEE;
             }
             return 1;
@@ -498,7 +498,7 @@ static int tower_lobby(int i,Bot *b,void *life,const float *p,const float *goal,
             lift_walk(b,life,p,street[k],1);
             if(d>4 && b->fwd>.8f)b->buttons|=BTN_SPRINT;
             if(wait>450 && wait%1000<400)b->buttons|=BTN_INTERACT;
-            if(wait>1200 && wait%1000>650)b->buttons|=BTN_MELEE;
+            if(wait>1200 && wait%1000>650 && try_pane(p,soldier_yaw(life),t))b->buttons|=BTN_MELEE;
             return 1;
         }
         u->stairSide=0;u->stairPause=t+9500;

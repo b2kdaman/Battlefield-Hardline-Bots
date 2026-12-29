@@ -20,6 +20,7 @@ typedef struct SRoute {
     char from[40], to[40];
     float a[3], b[3];        // endpoints (the spawn / flag positions the route was planned between)
     int n, fails;
+    ULONGLONG retryAt;
     float len;
     float pts[ROUTE_PTS][3];
 } SRoute;
@@ -30,7 +31,9 @@ static int g_routeN, g_routesLoaded, g_routesDirty;
 static int g_routeBuild = -1;                 // what is being planned: pair index (see routes_tick)
 static float g_routeBuildA[3], g_routeBuildB[3];
 static char g_routeBuildFrom[40], g_routeBuildTo[40];
-static int g_routeBuildReversed;
+static int g_routeBuildReversed, g_routeOriginal;
+static char g_originalFrom[40],g_originalTo[40];
+static int leg1N=-1;
 static float g_routeBuildVia[3]; static int g_routeBuildHasVia;   // a flank variant: planned A -> via -> B
 static unsigned g_routePickSeed;   // the bot picking (spreads bots over a pair's variants)   // second try, planned from the other end (one end can sit on a small island of the grid)
 static unsigned g_routesUsed, g_routesBuilt, g_routesFailed;
@@ -118,6 +121,8 @@ static void routes_level_reset(void)
     nav_cancel_path(ROUTE_OWNER);
 }
 
+#include "pair_retry.inc"
+
 // A bot (re)spawned at p: count it in its team's spawn spot (a new spot once it is 25 m from every known one).
 static void routes_note_spawn(int team, const float *p)
 {
@@ -161,7 +166,7 @@ static int route_pair_base(int k, char *from, char *to, float *a, float *b)
             const float *fp = g_fi[flags[j]].pos;
             snprintf(from, 40, "spawn%d#%d", g_spawns[s].team, s);   // by index: the spot's position drifts as spawns are averaged
             snprintf(to, 40, "flag@%.0f,%.0f", fp[0], fp[2]);
-            memcpy(a, g_spawns[s].p, 12); memcpy(b, fp, 12);
+            memcpy(a, g_spawns[s].p, 12); memcpy(b, access_target(flags[j],0), 12);
             return 1;
         }
     }
@@ -171,7 +176,7 @@ static int route_pair_base(int k, char *from, char *to, float *a, float *b)
             const float *p = g_fi[flags[i]].pos, *q = g_fi[flags[j]].pos;
             snprintf(from, 40, "flag@%.0f,%.0f", p[0], p[2]);
             snprintf(to, 40, "flag@%.0f,%.0f", q[0], q[2]);
-            memcpy(a, p, 12); memcpy(b, q, 12);
+            memcpy(a,access_target(flags[i],0),12); memcpy(b,access_target(flags[j],0),12);
             return 1;
         }
     return 0;
@@ -235,8 +240,11 @@ static void routes_tick(void)
         for (int k = 0; route_pair(k, from, to, a, b, via, &hasVia); k++) {
             if (!from[0]) continue;
             int i = route_find(from, to);
-            if (i >= 0 && (g_routes[i].n == 0 || g_routes[i].fails < 3)) continue;   // (n 0: no route exists - not until "routes rebuild")
+            if(i>=0 && (g_routes[i].fails<3 || t<g_routes[i].retryAt))continue;
             if (i < 0 && route_find(to, from) >= 0) continue;
+            leg1N=-1;
+            g_routeOriginal=i;
+            strcpy(g_originalFrom,from);strcpy(g_originalTo,to);
             g_routeBuild = k; g_routeBuildReversed = hasVia;   // (a flank isn't retried the other way round)
             g_routeBuildHasVia = hasVia; if (hasVia) memcpy(g_routeBuildVia, via, 12);
             strcpy(g_routeBuildFrom, from); strcpy(g_routeBuildTo, to);
@@ -248,7 +256,7 @@ static void routes_tick(void)
         if (g_routeBuild < 0) { routes_save(); return; }
     }
     static float pts[ROUTE_PTS * 3];
-    static int leg1N = -1; static float leg1[ROUTE_PTS * 3];
+    static float leg1[ROUTE_PTS * 3];
     int n, deferred, partial;
     if (g_routeBuildHasVia && leg1N < 0) {   // flank: first leg to the via point
         nav_set_path_owner(ROUTE_OWNER);
@@ -297,17 +305,9 @@ static void routes_tick(void)
         return;
     } else {
         g_routesFailed++;
-        // Remember the failure as an empty route so it isn't retried every second (a later "routes rebuild" retries).
-        // (an existing route being re-planned - stuck on 3 times, or through a cut crossing - that can't be re-made is
-        // emptied too: it was kept with fails 3 and re-tried every frame, 91 times in 2 minutes on Code Blue)
-        int had = route_find(g_routeBuildFrom, g_routeBuildTo);
-        if (had < 0) had = route_find(g_routeBuildTo, g_routeBuildFrom);
-        if (had >= 0) { g_routes[had].n = 0; g_routes[had].fails = 3; g_routesDirty = 1; }
-        else if (g_routeN < MAX_ROUTES) {
-            SRoute *r = &g_routes[g_routeN++];
-            memset(r, 0, sizeof *r);
-            strcpy(r->from, g_routeBuildFrom); strcpy(r->to, g_routeBuildTo); r->fails = 3; r->n = 0;
-        }
+        // The reverse search is a probe for the original request. Never
+        // invalidate an independently stored return route.
+        remember_route_failure(g_routeOriginal,g_originalFrom,g_originalTo,t);
         H->log("routes: no %sroute %s -> %s (%s)", partial ? "complete " : "", g_routeBuildFrom, g_routeBuildTo, nav_last_error());
     }
     g_routeBuild = -1;
@@ -340,10 +340,19 @@ static int routes_pick_approach(const float *pos, const float *target, float *pa
                 float spread = 1.0f + 0.5f * (float)(((g_routePickSeed * 2654435761u) ^ ((unsigned)i * 40503u)) % 1000) / 1000.0f;
                 if ((d * 2 + rest) * spread < bestCost) { bestCost = (d * 2 + rest) * spread; best = i; bestK = k; bestRev = rev; }
             }
-            if (best >= 0 && nc < 16) { cand[nc].cost = bestCost; cand[nc].r = best; cand[nc].k = bestK; cand[nc].rev = bestRev; nc++; }
+            if(best>=0){
+                int at=nc;
+                if(nc<16)nc++;
+                else{
+                    at=0;
+                    for(int j=1;j<16;j++)if(cand[j].cost>cand[at].cost)at=j;
+                    if(cand[at].cost<=bestCost)continue;
+                }
+                cand[at].cost=bestCost;cand[at].r=best;cand[at].k=bestK;cand[at].rev=bestRev;
+            }
         }
     }
-    // cheapest first; the first one we can walk onto in a straight line wins (at most 4 checked)
+    // cheapest first; the first one we can walk onto in a straight line wins (at most 8 checked)
     best = -1;
     for (int tries = 0; tries < 8 && best < 0; tries++) {
         int m = -1;

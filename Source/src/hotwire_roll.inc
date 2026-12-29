@@ -1,3 +1,31 @@
+// Use the original long-distance road router for a new Hotwire trip.
+// Do not discard a drivable prefix just because an icon moved. The
+// local planner can still depart without icons or extend a short route.
+static int hw_long_goal(Bot *b,Drive *d,const float *p,float yaw,DriveShape car,ULONGLONG t)
+{
+    jobs_scan(t);
+    if (!jobs.n) return 0;
+    float from[3],goal[3]={0},best=0;
+    int start=road_point(p,20,-1,1,NULL,from,car.halfWidth);
+    if (start<0) return 0;
+    int component=g_roadComponent?g_roadComponent[start]:-1;
+    for (int k=0;k<jobs.n;k++) {
+        float q[3];
+        if (jobs.icons[k].kind || dist2d(p,jobs.icons[k].p)<70 ||
+            road_point(jobs.icons[k].p,40,component,0,NULL,q,0)<0) continue;
+        float range=dist2d(p,q),forward=cosf(hw_bearing(p,q)-yaw);
+        if (range<60 || forward<-.2f) continue;
+        float score=fminf(250,range)+100*forward;
+        for (int j=0;j<6 && j<d->hot.visits;j++)
+            if (dist2d(q,d->hot.recent[j])<30) score*=.25f;
+        if (score>best) { best=score; memcpy(goal,q,12); }
+    }
+    if (best<=0) return 0;
+    memcpy(b->target,goal,12);
+    b->planAt=0; d->cruiseAt=t+4000;
+    return 1;
+}
+
 // Leave the committed prefix alone on budget deferral or a failed join.
 // When the local planner cannot depart, give the existing road search
 // a stable, forward-biased destination, even in the absence of icons.
@@ -8,7 +36,7 @@ static int hw_roll(int i,Bot *b,Drive *d,void *v,const float *p,DriveShape car,
     static int builds;
     HotDrive *h=&d->hot;
     if (h->grid!=g_nav->serial) {
-        h->grid=g_nav->serial; h->visits=0;
+        h->grid=g_nav->serial; h->visits=0; h->roadRetry=0;
         b->wp=b->npts=0; b->planAt=d->cruiseAt=h->nextPlan=0;
         nav_cancel_path(i);
     }
@@ -22,7 +50,7 @@ static int hw_roll(int i,Bot *b,Drive *d,void *v,const float *p,DriveShape car,
         const float *q=b->path+3*k;
         length+=dist2d(tail,q); tail=q;
     }
-    if (length>=50) return 1;
+    if (length>=50 || (h->hybrid && d->onNet && length>=30)) return 1;
     if (frame!=H->frame) { frame=H->frame; builds=0; }
     int request=nav_path_state(i,NULL);
     if (t<h->nextPlan || builds>=2) return b->npts || d->cruiseAt;
@@ -30,6 +58,8 @@ static int hw_roll(int i,Bot *b,Drive *d,void *v,const float *p,DriveShape car,
     // when it completes just after the fallback target expires.
     if (!b->npts && request>0 && d->cruiseAt) return 1;
     builds++; h->nextPlan=t+250+(i%5)*17;
+    if (h->hybrid && !b->npts && !d->cruiseAt && t>=h->roadRetry &&
+        hw_long_goal(b,d,p,yaw,car,t)) return 1;
     HotRoad road={g_nav,mask,roadCosts,h,car,112,nav_clearance_table(g_nav)};
     HotLeg leg={0};
     memcpy(leg.p,tail,12); leg.yaw=yaw;

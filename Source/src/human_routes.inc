@@ -7,12 +7,20 @@ static unsigned g_learnedFirst;   // plans that took a learned route first (brai
 // go into the level's learned file as a "route foot" record (learn.c merges one that is mostly the way of a known
 // route into that one: it counts another use). A bot that is lost - the planner found no route, or it keeps getting
 // stuck at the same spot - follows the learned route that passes near it and takes it closest to where it is going.
+#include "crossing.inc"
 #define MAX_TRAILS 32
-typedef struct Trail { void *walker; float takeoff[3],peak; ULONGLONG takeoffAt; void *player; int n; float pts[BL_ROUTE_PTS][3]; ULONGLONG movedAt; float last[3]; int hasLast; void *wetSoldier; ULONGLONG wetAt; float wetPos[3]; } Trail;
+typedef struct Trail { void *walker; CrossingTrace trace; void *player; int n; float pts[BL_ROUTE_PTS][3]; ULONGLONG movedAt; float last[3]; int hasLast; void *wetSoldier; ULONGLONG wetAt; float wetPos[3]; } Trail;
 static unsigned g_humanVaults, g_humanDoors;
 static Trail g_trails[MAX_TRAILS];
 static unsigned g_humanRoutes, g_humanRoutesUsed;
 static ULONGLONG g_trailAt;
+#include "crossing_runtime.inc"
+static void reset_human_traversal(void)
+{
+    memset(g_trails,0,sizeof g_trails);
+    memset(crossingProbe,0,sizeof crossingProbe);
+    crossingGrid=0;crossingCount=crossingCursor=0;
+}
 
 // Picking a learned route (the tester 2026-10-26: "make sure bots don't all group together"): every bot near a learned route
 // used to take the same best one, so a spawn wave walked it as one knot. Each bot sees each route up to 60% longer
@@ -72,20 +80,10 @@ static void trail_finish(Trail *tr, const char *why)
     tr->n = 0;
 }
 
-// Between two looks 250 ms apart a human moved from a to b:
-//  - up 0.45 m or more over under 3 m (no staircase rises that fast): a vault / climb. Learned as a spot passed with a
-//    jump (bots jump there on the way in - movement.inc) and as an extra grid link so routes may go over it.
-//  - through a door / pane the bots learned as shut (or tried and failed once): it opens - learned as one that does.
+// Door observations remain independent of verified vault demonstrations.
 static void human_moves(void *pl, const float *a, const float *b)
 {
-    float d = dist2d(a, b), rise = b[1] - a[1];
-    if (d > 0.3f && d < 3.0f && rise > 0.45f && rise < 2.2f && g_learn) {
-        float h[2] = { (b[0] - a[0]) / d, (b[2] - a[2]) / d };
-        int k = bl_note_stuck(g_learn, BL_FOOT, a, h, (long)time(NULL));
-        if (k >= 0) bl_note_result(g_learn, k, 1, 1, (long)time(NULL));
-        if (g_nav && !g_navBuilding) nav_add_link(g_nav, a, b, 6.0f);
-        if (g_humanVaults++ < 40) H->log("learn: %s vaulted / climbed %.1f m at %.0f %.0f %.0f", (char *)pl + OFF_PLAYER_NAME, rise, a[0], a[1], a[2]);
-    }
+    float d=dist2d(a,b);
     if (d > 0.2f && d < 6.0f) {
         float mid[3] = { (a[0] + b[0]) / 2, (a[1] + b[1]) / 2 + 1.2f, (a[2] + b[2]) / 2 };
         for (int k = 0; k < g_breachN; k++) {
@@ -121,13 +119,17 @@ static void human_routes_tick(void)
     ULONGLONG t = now_ms();
     if (t - g_trailAt < 250 || !g_learn) return;
     g_trailAt = t;
+    crossing_tick();
     for (int k = 0; k < MAX_TRAILS; k++) {   // players who left, or died
         Trail *tr = &g_trails[k];
         if (!tr->player) continue;
         int here = 0;
         for (int j = 0; j < g_playerCount; j++) if (g_players[j] == tr->player) { here = 1; break; }
         if (!here) { tr->n = 0; tr->player = NULL; continue; }   // (its memory may be gone: don't read its name)
-        if (!bot_soldier(tr->player) && tr->n) trail_finish(tr, "died");
+        if(!bot_soldier(tr->player)){
+            if(tr->n)trail_finish(tr,"died");
+            tr->hasLast=0;tr->trace.at=0;tr->walker=NULL;
+        }
     }
     for (int j = 0; j < g_playerCount; j++) {
         void *pl = g_players[j];
@@ -141,29 +143,17 @@ static void human_routes_tick(void)
         }
         if (!tr) { if (!freeTr) continue; tr = freeTr; memset(tr, 0, sizeof *tr); tr->player = pl; }
         const float *p = soldier_pos(s);
+        int riding=player_vehicle(pl,NULL)!=NULL;
+        if(tr->walker!=s || riding){
+            if(tr->n)trail_finish(tr,"end of walk");
+            tr->hasLast=0;tr->trace.at=0;tr->walker=s;
+            if(riding)continue;
+        }
         observe_human_exit(tr,s,p,t);
-        if(tr->walker!=s || player_vehicle(pl,NULL)){
-            tr->hasLast=0;tr->takeoffAt=0;tr->walker=s;
-        }
-        // A fence vault can end at the same height and span several samples.
-        // Remember both sides of the actual crossing instead of a point in midair.
-        if(tr->hasLast && !tr->takeoffAt && p[1]-tr->last[1]>.18f){
-            memcpy(tr->takeoff,tr->last,12);tr->peak=p[1];tr->takeoffAt=t;
-        }
-        if(tr->takeoffAt){
-            float *a=tr->takeoff,d=dist2d(a,p);
-            tr->peak=fmaxf(tr->peak,p[1]);
-            if(t-tr->takeoffAt>1600 || d>5 || fabsf(p[1]-a[1])>2.3f)tr->takeoffAt=0;
-            else if(d>1.2f && tr->peak-a[1]>.46f && p[1]<tr->peak-.12f){
-                float dx=(p[0]-a[0])/d,dz=(p[2]-a[2])/d,h;
-                if(low_obstacle(a,dx,dz,fminf(d,2.8f),&h) && g_lastHitDist<d-.35f){
-                    float dir[]={dx,dz};
-                    int k=bl_note_stuck(g_learn,BL_FOOT,a,dir,(long)time(NULL));
-                    if(k>=0)bl_note_result(g_learn,k,1,1,(long)time(NULL));
-                    if(g_nav && !g_navBuilding)nav_add_link(g_nav,a,p,3.0f);
-                    tr->takeoffAt=0;
-                }
-            }
+        if(tr->hasLast){
+            Crossing crossing;
+            int grounded=tr->trace.at && approach_supported(p);
+            if(crossing_sample(&tr->trace,tr->last,p,t,grounded,&crossing))crossing_learn(&crossing);
         }
         if (tr->hasLast) human_moves(pl, tr->last, p);
         memcpy(tr->last, p, 12); tr->hasLast = 1;

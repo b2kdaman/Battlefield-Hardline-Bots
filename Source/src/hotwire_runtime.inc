@@ -8,7 +8,6 @@ typedef struct HotSample {
 } HotSample;
 static HotSample hotSamples[MAX_BOTS][HW_SAMPLES];
 static unsigned hotCursor[MAX_BOTS], hotGeneration;
-enum { HW_NORMAL, HW_REPAIR, HW_PICKUP, HW_BUILD, HW_QUEUE, HW_TRAFFIC };
 
 static void hw_print(int i,const HotSample *s)
 {
@@ -55,7 +54,7 @@ static void hw_record(int i,Bot *b,Drive *d,void *v,const float *p,ULONGLONG t)
     if (g_hotwireTrace || s->reason) hw_print(i,s);
 }
 
-static int hw_recover(int i,Bot *b,Drive *d,void *v,const float *p,DriveShape car,ULONGLONG t)
+static int drive_watch_progress(int i,Bot *b,Drive *d,void *v,const float *p,ULONGLONG t)
 {
     HotDrive *h=&d->hot;
     int valid=b->wp>=0 && b->wp<b->npts;
@@ -64,8 +63,16 @@ static int hw_recover(int i,Bot *b,Drive *d,void *v,const float *p,DriveShape ca
     else if (valid && d->queueing && d->queueSince && t<=d->queueAt+200) h->hold=HW_QUEUE;
     else if (h->trafficHold && t<=h->trafficAt+200) h->hold=HW_TRAFFIC;
     int action=hw_watch(&h->watch,p,progress,h->hold,t);
-    if (!action) return 0;
+    if (!action) {
+        if (!h->active && !h->watch.attempts) d->stuck=0;
+        return 0;
+    }
     h->reason=action;
+    if (!h->active) {
+        d->stuck=h->watch.attempts;
+        H->log("drive recovery: bot=%d action=%d xyz=%.1f,%.1f,%.1f route=%d/%d speed=%.1f",
+               i,action,p[0],p[1],p[2],b->wp,b->npts,d->speed);
+    }
     if (action==HW_VERIFY) {
         if (!veh_xf_trusted(v) && !d->xfRejected) {
             d->xfRejected=1; vehicle_xf_reject(v); d->motionAt=0;
@@ -75,8 +82,9 @@ static int hw_recover(int i,Bot *b,Drive *d,void *v,const float *p,DriveShape ca
         return 0;
     }
     if (action==HW_LEAVE && d->speed<2.5f) {
+        if (!h->active && d->speed<1) release_stranded_crew(i,v,t);
         b->noVeh=v; b->noVehUntil=t+45000; g_driveGiveUps++;
-        vehicle_exit(b,t,d,"Hotwire departure exhausted");
+        vehicle_exit(b,t,d,"vehicle departure exhausted");
         return 1;
     }
     float yaw=drive_yaw(d,v,t);
@@ -84,6 +92,14 @@ static int hw_recover(int i,Bot *b,Drive *d,void *v,const float *p,DriveShape ca
     avoid_road(d,block,t);
     nav_cancel_path(i); b->wp=b->npts=0; b->planAt=0;
     h->nextPlan=d->cruiseAt=d->reverseUntil=d->noRouteSince=0;
+    h->roadRetry=t+5000;
+    if (h->hybrid && !h->active) {
+        memcpy(d->failedStart,p,12); d->retryStartUntil=t+5000;
+        // Use a different departure even when the drawn lane has no risk entry.
+        if (d->alternateRoadUntil<t+6500) d->alternateRoadUntil=t+6500;
+        d->journey.count=0;
+        if (!d->recoveryAt) { d->recoveryAt=t; memcpy(d->recoveryFrom,p,12); }
+    }
     h->avoidSide=action==HW_REVERSE ? (d->freeR>d->freeL ? 1 : -1) : -h->avoidSide;
     if (action==HW_REVERSE && d->speed<3) {
         // reverse_tick checks the rear and side clearances before applying input.

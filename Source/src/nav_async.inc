@@ -150,12 +150,63 @@ static float request_remaining(const NavRequest *q,const float *p)
     if(q->mask || !isfinite(q->target[1]) || !isfinite(p[1]))return flat;
     return flat+2.0f*fmaxf(0,fabsf(p[1]-q->target[1])-0.6f);
 }
+// A floor trace can land on perfectly good ground behind a partition.
+// Require a vertical face at both heights on the same lane. A low fence,
+// lintel or sloping step alone must not suppress the movement controller.
+int nav_foot_wall(NavRayFn ray,const float *from,const float *to,float halfWidth,float *contact)
+{
+    float dx=to[0]-from[0],dz=to[2]-from[2],len=hypotf(dx,dz);
+    if(!ray || len<.05f || !isfinite(from[1]))return 0;
+    for(int lane=0;lane<(halfWidth>0?3:1);lane++){
+        float side=lane==0?0:lane==1?halfWidth:-halfWidth;
+        float a[]={from[0]+dz/len*side,from[1]+1.62f,from[2]-dx/len*side};
+        float b[]={a[0]+dx,a[1],a[2]+dz},upper[3],lower[3],normal[3];
+        if(!ray(a,b,upper,normal) || fabsf(normal[1])>.38f)continue;
+        a[1]=b[1]=from[1]+.88f;
+        if(!ray(a,b,lower,normal) || fabsf(normal[1])>.38f ||
+           hypotf(upper[0]-lower[0],upper[2]-lower[2])>.32f)continue;
+        if(contact){contact[0]=lower[0];contact[1]=from[1];contact[2]=lower[2];}
+        return 1;
+    }
+    return 0;
+}
+
+// Grid cells can straddle thin walls. Anchor the search on the soldier's
+// side, otherwise even an optimal route starts by walking through the wall.
+static int request_foot_start(const NavRequest *q,int start)
+{
+    const NavGrid *g=q->grid;
+    const float *s=q->source;
+    float p[3];node_pos(g,start,p);
+    if(!nav_foot_wall(q->ray,s,p,.27f,NULL))return start;
+    int cell=nav_cell_index(g,s[0],s[2]),best=-1;
+    float cost=1e30f;
+    for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++){
+        int x=cell%g->w+dx,z=cell/g->w+dz;
+        if(x<0 || x>=g->w || z<0 || z>=g->h)continue;
+        for(int k=0;k<L;k++){
+            int n=(z*g->w+x)*L+k;
+            if(n==start || !(g->flags[n]&NAV_WALKABLE) || (g->flags[n]&NAV_WATER) || !g->edges[n])continue;
+            node_pos(g,n,p);
+            float dy=fabsf(p[1]-s[1]),d=hypotf(p[0]-s[0],p[2]-s[2]);
+            float score=d+2.5f*dy;
+            if(d>3.2f || dy>1.45f || score>=cost || nav_foot_wall(q->ray,s,p,.27f,NULL))continue;
+            if((dy>fminf(.95f,.38f+.55f*d) || !nav_segment_clear(q->ray,s,p)) &&
+               !nav_stair_clear(q->ray,s,p))continue;
+            cost=score;best=n;
+        }
+    }
+    return best;
+}
+
 static int request_begin(NavRequest *q)
 {
     if(!q->startedAt)q->startedAt=now_ms();
     const NavGrid *g=q->grid;
     float *s=q->prefix?q->prefixPos:q->source;
     q->start=nearest_node(g,s[0],s[1],s[2]);
+    if(q->start>=0 && !q->mask && !q->prefix && q->ray && !(g->flags[q->start]&NAV_WATER))
+        q->start=request_foot_start(q,q->start);
     q->goal=nearest_node(g,q->target[0],q->target[1],q->target[2]);
     if(q->mask && q->goal<0 && !isnan(q->target[1]))q->goal=nearest_node(g,q->target[0],NAN,q->target[2]);
     if(q->start<0 && q->mask && !q->longLegs && q->goal>=0 && !q->prefix){q->phase=3;return 1;}
@@ -228,7 +279,8 @@ static int request_rescue(NavRequest *q,double deadline)
                fabsf(g->height[node]-g->height[origin])>1.5f)continue;
             float p[3];node_pos(g,node,p);
             if(q->mask){g_pathMask=NULL;int connected=straight_walkable(g,origin,node);g_pathMask=savedMask;if(!connected)continue;}
-            if(!nav_segment_clear(q->ray,q->source,p))continue;
+            if(!nav_segment_clear(q->ray,q->source,p) ||
+               (!q->mask && nav_foot_wall(q->ray,q->source,p,.27f,NULL)))continue;
             q->rescueAttempts++;q->prefix=1;memcpy(q->prefixPos,p,12);
             return request_begin(q);
         }
@@ -259,6 +311,24 @@ static void request_prepare_output(NavRequest *q)
     if(isnan(q->fromPos[1]))q->fromPos[1]=q->grid->height[q->start];
     if(q->prefix){memcpy(q->points,q->prefixPos,12);memcpy(q->fromPos,q->prefixPos,12);q->links[0]=-1;q->n=1;}
 }
+// The bot walks a dogleg via the offset midpoint. An unobstructed
+// parallel ray alone cannot guarantee either leg clears the door frame.
+static int request_door_point(NavRayFn ray,const float *a,const float *b,int check,float *out)
+{
+    float dx=b[0]-a[0],dz=b[2]-a[2],len=hypotf(dx,dz);
+    float mid[]={(a[0]+b[0])*.5f,fmaxf(a[1],b[1]),(a[2]+b[2])*.5f};
+    memcpy(out,mid,12);
+    if(!ray || len<.01f)return 0;
+    for(int k=0;k<4;k++){
+        float offset=kDoorOffsets[k];
+        if(!pair_clear(ray,a[0],a[1],a[2],b[0],b[1],b[2],offset))continue;
+        float via[]={mid[0]-dz/len*offset,mid[1],mid[2]+dx/len*offset};
+        if(check && (nav_foot_wall(ray,a,via,.27f,NULL) || nav_foot_wall(ray,via,b,.27f,NULL)))continue;
+        memcpy(out,via,12);return 1;
+    }
+    return 0;
+}
+
 static void request_advance(NavRequest *q,double deadline)
 {
     const NavGrid *g=q->grid;
@@ -320,6 +390,12 @@ static void request_advance(NavRequest *q,double deadline)
         }
         if((q->popped&255)==0 && now_ms()-q->startedAt>8000){request_finish(q,0,"A* time limit");return;}
         q->scanNode=cur;q->scanDirection=0;q->scanPhysics=q->ray && request_near_block(q,cur);
+        // Only recheck walking edges around this bot's recent blockage.
+        // Keep doors, vaults, explicit links and other bots' routes intact.
+        if(!q->mask && q->ray){
+            const FootTraffic *loop=&loopCells[q->owner][cur%512];
+            q->scanPhysics=loop->serial==q->serial && loop->node==cur && loop->until>q->startedAt;
+        }
         }
         for(int d=q->scanDirection;d<8;d++){
             if(now_ms()>=deadline){q->scanDirection=d;return;}
@@ -329,7 +405,16 @@ static void request_advance(NavRequest *q,double deadline)
                 vehicle_edge_in_jam(g, cur, nb)) continue;
             if(q->scanPhysics){
                 float from[3],to[3];node_pos(g,cur,from);node_pos(g,nb,to);
-                if(!nav_segment_clear(q->ray,from,to)){request_block_edge(q,cur,nb);continue;}
+                if(q->mask){
+                    if(!nav_segment_clear(q->ray,from,to)){request_block_edge(q,cur,nb);continue;}
+                }else if(nav_foot_wall(q->ray,from,to,.27f,NULL)){
+                    // A doorway can be offset from the cell centre. Only
+                    // keep that crossing if an actual opening is still there.
+                    float via[3];
+                    int passage=!(d&1) && (g->fences[cur]&(1<<(d+1))) &&
+                        request_door_point(q->ray,from,to,1,via);
+                    if(!passage && !nav_stair_clear(q->ray,from,to))continue;
+                }
             }
             float climb=g->height[nb]-g->height[cur],step=((d&1)?1.4142f:1.0f)*g->cell;
             static const float driveCost[8]={1.0f,0.5f,1.0f,1.6f,2.5f,12.0f,0.2f,1.0f};   /* 6: driven / scanned road */
@@ -356,7 +441,15 @@ static void request_advance(NavRequest *q,double deadline)
             if(nx<0 || nz<0 || nx>=g->w || nz>=g->h)continue;
             int nc=nz*g->w+nx;
             int nl=neighbour_layer(g,c,cur%L,nc,0);
-            if(nl>=0)request_relax(g,cur,nc*L+nl,g_searchCost[cur]+g->cell+FENCE_COST+request_foot_cost(q,nc*L+nl),gx,gz,hw);
+            if(nl<0)continue;
+            int nb=nc*L+nl;
+            // A failed crossing can also be a saved fence link. Low vaults
+            // and panels that actually opened still pass the two-height test.
+            if(q->scanPhysics){
+                float from[3],to[3];node_pos(g,cur,from);node_pos(g,nb,to);
+                if(nav_foot_wall(q->ray,from,to,.27f,NULL))continue;
+            }
+            request_relax(g,cur,nb,g_searchCost[cur]+g->cell+FENCE_COST+request_foot_cost(q,nb),gx,gz,hw);
         }
         for(int k=0;k<g_linkCount && !q->mask;k++)if(g_links[k].g==g && g_links[k].from==cur)
             request_relax(g,cur,g_links[k].to,g_searchCost[cur]+g_links[k].cost+request_foot_cost(q,g_links[k].to),gx,gz,hw);
@@ -397,10 +490,9 @@ static void request_advance(NavRequest *q,double deadline)
             int dx=cb%g->w-ca%g->w,dz=cb/g->w-ca/g->w,d=-1;
             for(int k=0;k<8;k+=2)if(kDir[k][0]==dx && kDir[k][1]==dz)d=k;
             if(d>=0 && (g->fences[a]&(1<<(d+1)))){
-                float pa[3],pb[3],off=0;node_pos(g,a,pa);node_pos(g,b,pb);
-                for(int k=0;k<4 && q->ray;k++)if(pair_clear(q->ray,pa[0],pa[1],pa[2],pb[0],pb[1],pb[2],kDoorOffsets[k])){off=kDoorOffsets[k];break;}
-                float vx=pb[0]-pa[0],vz=pb[2]-pa[2],ln=sqrtf(vx*vx+vz*vz),*o=&q->points[q->n*3];
-                o[0]=(pa[0]+pb[0])*0.5f-vz/ln*off;o[1]=fmaxf(pa[1],pb[1]);o[2]=(pa[2]+pb[2])*0.5f+vx/ln*off;
+                float pa[3],pb[3],*o=&q->points[q->n*3];
+                node_pos(g,a,pa);node_pos(g,b,pb);
+                request_door_point(q->ray,pa,pb,!q->mask && recent_walk_loop(g,a),o);
                 q->links[q->n]=-1;memcpy(q->fromPos,o,12);q->n++;
             }
         }

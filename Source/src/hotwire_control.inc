@@ -1,4 +1,4 @@
-// Pure Hotwire decisions shared by the server and offline tests.
+// Ground vehicle and Hotwire decisions shared by the server and offline tests.
 // Units: metres, seconds, radians, timestamps in monotonic milliseconds.
 typedef struct HotWatch {
     float anchor[3], previous[3], advance, escape[3];
@@ -6,6 +6,7 @@ typedef struct HotWatch {
     int attempts;
 } HotWatch;
 
+enum { HW_NORMAL, HW_REPAIR, HW_PICKUP, HW_BUILD, HW_QUEUE, HW_TRAFFIC };
 enum { HW_DRIVE, HW_VERIFY, HW_REVERSE, HW_REDIRECT, HW_LEAVE };
 static int hw_watch(HotWatch *w,const float *p,float along,int hold,ULONGLONG now)
 {
@@ -44,6 +45,29 @@ static float hw_steer(DriveShape shape,float err,float distance,float speed,floa
         input=fmaxf(prior-delta,fminf(prior+delta,input));
     }
     return fmaxf(-1,fminf(1,input));
+}
+
+// Preserve heading control for manoeuvring. As speed and lookahead
+// increase, let the curvature tracker carry the steering load.
+static float drive_hybrid_steer(DriveShape car,float err,float prev,float distance,
+                                float speed,float last,float dt)
+{
+    float legacy=drive_steer(err,prev,last,speed,dt);
+    // Long-wheelbase vehicles need curvature control even on slow bends.
+    float weight=car.turnRadius>=6.f ? (speed-1.f)/2.f : (speed-3.f)/5.f;
+    weight=fminf(1.f,fmaxf(0.f,weight));
+    if (!weight) return legacy;
+    float pursuit=hw_steer(car,err,distance,speed,last,dt);
+    return legacy+(pursuit-legacy)*weight;
+}
+
+// A waypoint roughly perpendicular to a stopped vehicle can require a
+// multi-point turn. Wait for actual lack of motion, even across replans.
+static int drive_side_start(const HotWatch *watch,float err,float speed,
+                            float distance,float moved,ULONGLONG t)
+{
+    return watch->last && t-watch->since>=1800 && moved<1.2f && speed<1.5f &&
+           fabsf(err)>1.18f && fabsf(err)<=2.2f && distance<13.f;
 }
 
 static float hw_corner_limit(DriveShape shape,float err,float distance)
@@ -97,6 +121,7 @@ typedef struct HotDrive {
     unsigned generation;
     ULONGLONG nextPlan, nextTrace, pending, trafficAt, brakeAt, passCheck, requestAt;
     float recent[6][3], longitudinal, brake, trafficLimit, lastPos[3];
-    int visits, reason, hold, queuedFor, avoidSide, active, trafficHold;
+    int visits, reason, hold, queuedFor, avoidSide, active, trafficHold, hybrid;
+    ULONGLONG roadRetry;
     unsigned grid;
 } HotDrive;

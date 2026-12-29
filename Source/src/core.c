@@ -217,7 +217,7 @@ typedef void (*InputDigital_t)(void *state, unsigned hash, char pressed);
 typedef void (*InputAnalog_t)(void *state, unsigned hash, float level);
 static InputCopy_t o_inputCopy;
 static CallHook g_hookCopy;
-enum { BTN_FIRE = 1, BTN_SPRINT = 2, BTN_JUMP = 4, BTN_INTERACT = 8, BTN_MELEE = 16, BTN_RELOAD = 32, BTN_ZOOM = 64, BTN_CROUCH = 128, BTN_EXIT = 256, BTN_LEAN = 512, BTN_CHUTE = 1024, BTN_GL = 2048, BTN_GADGET1 = 4096, BTN_GADGET2 = 8192, BTN_PRIMARY = 16384, BTN_STATIC = 32768, BTN_WEAPON1 = 65536, BTN_WEAPON2 = 131072, BTN_PICKUP = 262144, BTN_COUNT = 19, BTN_BOARD_RELEASE = 1u << 19, BTN_CHUTE_RELEASE = 1u << 20, BTN_USE_RELEASE = 1u << 21, BTN_GEAR_RELEASE = 1u << 22, BTN_REVIVE_INPUT = 1u << 23, BTN_REVIVE_ACCEPT = 1u << 24, BTN_BAG_INPUT=1u<<25, BTN_BAG_USE=1u<<26 };
+enum { BTN_FIRE = 1, BTN_SPRINT = 2, BTN_JUMP = 4, BTN_INTERACT = 8, BTN_MELEE = 16, BTN_RELOAD = 32, BTN_ZOOM = 64, BTN_CROUCH = 128, BTN_EXIT = 256, BTN_LEAN = 512, BTN_CHUTE = 1024, BTN_GL = 2048, BTN_GADGET1 = 4096, BTN_GADGET2 = 8192, BTN_PRIMARY = 16384, BTN_STATIC = 32768, BTN_WEAPON1 = 65536, BTN_WEAPON2 = 131072, BTN_PICKUP = 262144, BTN_COUNT = 19, BTN_BOARD_RELEASE = 1u << 19, BTN_CHUTE_RELEASE = 1u << 20, BTN_USE_RELEASE = 1u << 21, BTN_GEAR_RELEASE = 1u << 22, BTN_REVIVE_INPUT = 1u << 23, BTN_REVIVE_ACCEPT = 1u << 24, BTN_BAG_INPUT=1u<<25, BTN_BAG_USE=1u<<26, BTN_SEAT_INPUT=1u<<27 };
 static const unsigned kBtnHash[BTN_COUNT] = { EIA_FIRE, EIA_SPRINT, EIA_JUMP, EIA_INTERACT, EIA_MELEE, EIA_RELOAD, EIA_ZOOM, EIA_CROUCH, EIA_CHANGE_VEHICLE, EIA_VEHICLE_POSE, EIA_PARACHUTE, EIA_SWITCH_GL, EIA_SWITCH_GADGET1, EIA_SWITCH_GADGET2, EIA_SWITCH_PRIMARY, EIA_SWITCH_STATIC, EIA_SELECT_WEAPON1, EIA_SELECT_WEAPON2, EIA_PICKUP };
 static const char *kBtnNames[BTN_COUNT] = { "fire", "sprint", "jump", "interact", "melee", "reload", "zoom", "crouch", "exit", "lean", "chute", "launcher", "gadget1", "gadget2", "primary", "static", "weapon1", "weapon2", "pickup" };
 static unsigned g_testHash;   // "presshash <hex>": that input held (digital) on every bot, for finding keys
@@ -254,6 +254,14 @@ static void h_inputCopy(void *dst, void *src)
             track(src,accept,1);
             ((InputDigital_t)(H->image+RVA_INPUT_SET_DIGITAL))(src,accept,(btn & BTN_REVIVE_ACCEPT)!=0);
         }
+        // Explicit trigger-up between bursts, including a lost target.
+        if (btn & BTN_SEAT_INPUT) {
+            unsigned release=(BTN_FIRE|BTN_PRIMARY)&~btn;
+            for (int k=0;k<BTN_COUNT;k++) if (release & (1u<<k)) {
+                track(src,kBtnHash[k],1);
+                ((InputDigital_t)(H->image+RVA_INPUT_SET_DIGITAL))(src,kBtnHash[k],0);
+            }
+        }
         if (btn & BTN_GEAR_RELEASE) {
             gearButtons=btn;gearPlayer=FIELD((char*)dst-0x10,OFF_PP_PLAYER,void*);
             const unsigned keys=BTN_GADGET1|BTN_GADGET2|BTN_PRIMARY|BTN_FIRE;
@@ -277,7 +285,7 @@ static void h_inputCopy(void *dst, void *src)
             ((InputDigital_t)(H->image + RVA_INPUT_SET_DIGITAL))(src, EIA_CHANGE_VEHICLE, 0);
         }
         if (g_testHash) { track(src, g_testHash, 1); ((InputDigital_t)(H->image + RVA_INPUT_SET_DIGITAL))(src, g_testHash, 1); }
-        if (pitch || heliOwns) { track(src, EIA_PITCH, 1); ((InputAnalog_t)(H->image + RVA_INPUT_SET_ANALOG))(src, EIA_PITCH, pitch); }
+        if (pitch || heliOwns || (btn & BTN_SEAT_INPUT)) { track(src, EIA_PITCH, 1); ((InputAnalog_t)(H->image + RVA_INPUT_SET_ANALOG))(src, EIA_PITCH, pitch); }
         if (yaw || heliOwns) { track(src, EIA_YAW, 1); ((InputAnalog_t)(H->image + RVA_INPUT_SET_ANALOG))(src, EIA_YAW, yaw); }
         if (thr) { track(src, EIA_THROTTLE, 1); ((InputAnalog_t)(H->image + RVA_INPUT_SET_ANALOG))(src, EIA_THROTTLE, thr); }
         if (roll || heliOwns) { track(src, EIA_ROLL, 1); ((InputAnalog_t)(H->image + RVA_INPUT_SET_ANALOG))(src, EIA_ROLL, roll); }

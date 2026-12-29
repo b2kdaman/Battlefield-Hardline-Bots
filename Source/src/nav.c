@@ -447,7 +447,8 @@ int nav_build_step(NavGrid *g, NavRayFn ray, int rayBudget, double maxMs)
             if(!expansion_old_cell(g,g->cursor>>2,1))used += probe_edge(g,ray,g->cursor>>2,g->cursor&3);
             if (++g->cursor >= n * 4) { g->phase = 2; g->cursor = 0; }
         }
-        if ((++steps & 63) == 0 && now_ms() - t0 > maxMs) break;
+        // A column with many stacked floors may cost dozens of casts.
+        if ((++steps & 15) == 0 && now_ms() - t0 >= maxMs) break;
     }
     g->raysCast += used;
     g->buildMs += now_ms() - t0;
@@ -737,7 +738,10 @@ static int route_shortcut(const NavGrid *g, NavRayFn ray, const int *nodes,
     }
     float to[3];
     node_pos(g, nodes[end], to);
-    return nav_segment_clear(ray, from, to);
+    // Beside a partition the outer clearance ray can START on its far
+    // side. Check actual shoulder width before skipping the first anchor.
+    if(!nav_segment_clear(ray,from,to))return 0;
+    return anchor>=0 || g_pathMask || !ray || !nav_foot_wall(ray,from,to,.27f,NULL);
 }
 
 #include "fixed_walls.inc"

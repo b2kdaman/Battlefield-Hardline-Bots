@@ -5,6 +5,68 @@
 
 static float wrap_pi(float a) { return atan2f(sinf(a), cosf(a)); }
 #include "drive_speed.inc"
+#include "ride_choice.inc"
+#include "seat_control.inc"
+
+static float windowBlock,streetBlock;
+static int seat_ray(const float *from,const float *to,float *hit,float *normal)
+{
+    float x=from[0]<to[0]?windowBlock:streetBlock;
+    if (x<0) return 0;
+    hit[0]=x; hit[1]=hit[2]=0;
+    return 1;
+}
+static void test_seat(void)
+{
+    float eye[3]={0}, enemy[3]={5,0,0};
+    windowBlock=1.5f; streetBlock=-1;
+    assert(!seat_clear(seat_ray,eye,enemy,0));
+    windowBlock=.4f; streetBlock=1.5f;
+    assert(!seat_clear(seat_ray,eye,enemy,0));
+    streetBlock=.5f;
+    assert(seat_clear(seat_ray,eye,enemy,0));
+    windowBlock=4.f;
+    assert(!seat_clear(seat_ray,eye,enemy,0));
+    assert(seat_clear(seat_ray,eye,enemy,1));
+    assert(!seat_aligned(5,.8f,0,0,1,0));
+    assert(!seat_aligned(5,.01f,0,0,0,.42f));
+    assert(seat_aligned(5,.05f,.02f,0,1,0));
+    assert(!seat_aligned(40,.05f,.02f,0,1,0));
+    assert(seat_score(15,.1f,0)<seat_score(10,1.5f,0));
+    assert(seat_score(15,.1f,1)<seat_score(10,.1f,0));
+    assert(!seat_burst(180,200,400,150) && seat_burst(201,200,400,150));
+    assert(!seat_burst(600,200,400,150) && seat_burst(760,200,400,150));
+    SeatTrack s={0};
+    assert(!seat_stalled(&s,100,.2f,0,1.3f,0,0));
+    assert(!seat_stalled(&s,580,.2f,0,1.3f,0,0));
+    assert(seat_stalled(&s,601,.2f,0,1.3f,0,0));
+    assert(!seat_stalled(&s,630,.3f,0,.8f,0,0));
+    assert(!seat_stalled(&s,800,.4f,0,.01f,0,1) && !s.sampleAt);
+    assert(!seat_stalled(&s,900,.3f,.1f,0,.5f,0));
+    assert(seat_stalled(&s,1420,.4f,.1f,0,.5f,0));
+}
+
+static void test_ride(void)
+{
+    assert(veh_seat_guess("COUPE_LE")==2 && veh_seat_guess("COUPE_CR")==2);
+    assert(veh_seat_guess("SUV_CR")==4 && veh_seat_guess("TRANSPORT_HELI_LE")==6);
+    assert(pickup_ready(0,4000,0,0));
+    assert(!pickup_ready(8,4000,0,0));
+    assert(!pickup_ready(0,12000,2500,0));
+    assert(!pickup_ready(0,12000,0,1));
+    assert(!ride_worthwhile(60,5,55,0));
+    assert(ride_radius(100)==50 && ride_radius(800)==155);
+    assert(ride_worthwhile(480,135,390,0));
+    assert(ride_worthwhile(500,65,560,0));
+    assert(!ride_worthwhile(160,75,185,0));
+    assert(!ride_worthwhile(500,45,500,1));
+    assert(ride_cost(450,28,440,1,0)<ride_cost(450,21,440,0,0));
+    assert(ride_cost(450,33,440,0,1)<ride_cost(450,26,440,0,0));
+    assert(wait_can_step(500,6,1600,0));
+    assert(!wait_can_step(500,6,1600,1));
+    assert(!wait_can_step(35,6,3000,0));
+    assert(!wait_can_step(180,25,2600,0));
+}
 
 static void test_speed(void)
 {
@@ -100,6 +162,88 @@ static void check_detour(NavGrid *g, int owner)
     nav_set_path_owner(-1);
 }
 
+// A partition between two cells with perfectly walkable floor on both
+// sides. Its ends leave two exits. The normal can also model a ramp.
+static float wallX=1.5f,wallZ=2,wallWidth=.85f,wallTop=3,wallBottom,wallSlope;
+static int wall_ray(const float *a,const float *b,float *p,float *n)
+{
+    if(a[0]==b[0])return 0;
+    float t=(wallX-a[0])/(b[0]-a[0]);
+    if(t<0 || t>1)return 0;
+    float y=a[1]+t*(b[1]-a[1]),z=a[2]+t*(b[2]-a[2]);
+    if(y<wallBottom || y>wallTop || fabsf(z-wallZ)>wallWidth)return 0;
+    if(p){p[0]=wallX;p[1]=y;p[2]=z;}
+    if(n){n[0]=-1;n[1]=wallSlope;n[2]=0;}
+    return 1;
+}
+
+// Model the 1.02 m descent across 1.2 m at the problematic landing on
+// The Beat. The saved grid has endpoints, only physics can confirm steps.
+static int landing_ray(const float *a,const float *b,float *p,float *n)
+{
+    if(a[0]!=b[0] || a[2]!=b[2])return wall_ray(a,b,p,n);
+    float height=-.255f*floorf((1.2f-a[0])/.3f+.01f);
+    if(a[1]<height || b[1]>height)return 0;
+    if(p){p[0]=a[0];p[1]=height;p[2]=a[2];}
+    if(n){n[0]=n[2]=0;n[1]=1;}
+    return 1;
+}
+
+static void test_landing(void)
+{
+    NavGrid g={0};g.w=2;g.h=1;g.cell=2;g.z0=2;
+    float height[2*L]={0};height[0]=-1.02f;height[L]=.33f;
+    unsigned char flags[2*L]={0},edges[2*L]={0};
+    flags[0]=flags[L]=NAV_WALKABLE;edges[0]=1;edges[L]=16;
+    g.height=height;g.flags=flags;g.edges=edges;
+    NavRequest q={0};q.grid=&g;q.source[0]=1.2f;q.source[2]=2;
+    int start=nearest_node(&g,1.2f,0,2);
+    assert(start==L);
+    q.ray=wall_ray;assert(request_foot_start(&q,start)<0);
+    q.ray=landing_ray;assert(request_foot_start(&q,start)==0);
+}
+
+static void test_wall(NavGrid *g)
+{
+    float a[]={0,0,2},b[]={2,0,2},hit[3];
+    assert(nav_foot_wall(wall_ray,a,b,.27f,hit) && hit[0]==wallX && hit[1]==0);
+    assert(nav_foot_wall(wall_ray,b,a,0,NULL));
+    wallTop=1.5f;assert(!nav_foot_wall(wall_ray,a,b,.27f,NULL));
+    wallTop=3;wallBottom=1;assert(!nav_foot_wall(wall_ray,a,b,.27f,NULL));
+    wallBottom=0;wallSlope=.8f;assert(!nav_foot_wall(wall_ray,a,b,.27f,NULL));
+    wallSlope=0;wallZ=3;
+    assert(!nav_foot_wall(wall_ray,a,b,0,NULL));
+    assert(nav_foot_wall(wall_ray,a,b,.27f,NULL));
+    wallZ=2;
+    float via[3];
+    // A parallel line fits at an offset of .9 m, but a shoulder still
+    // clips the partition during the turn back to the second cell.
+    assert(request_door_point(wall_ray,a,b,0,via));
+    assert(!request_door_point(wall_ray,a,b,1,via));
+    wallTop=1.5f;
+    assert(request_door_point(wall_ray,a,b,1,via));
+    wallTop=3;
+    NavRequest q={0};q.grid=g;q.ray=wall_ray;q.source[0]=1.1f;q.source[2]=2;
+    int start=nearest_node(g,1.1f,0,2);
+    assert(start==6*L && request_foot_start(&q,start)==5*L);
+    // Replanning must leave this row even though the saved grid
+    // thinks its straight links still work. No changes to shared edges.
+    g->fences[5*L]=1; // saved breakable crossing parallel to the ordinary edge
+    nav_walk_loop(3,g,hit);
+    nav_set_path_owner(3);
+    float path[96];
+    assert(!nav_find_path(g,wall_ray,1.1f,0,2,8,0,2,path,32));
+    for(int k=0;k<100 && nav_pending_paths();k++)nav_process_paths(5);
+    int n=nav_find_path(g,wall_ray,1.1f,0,2,8,0,2,path,32);
+    assert(n>=2 && path[3*n-3]==8 && path[3*n-1]==2);
+    for(int k=0;k<n;k++){
+        assert(!nav_foot_wall(wall_ray,k?path+3*k-3:q.source,path+3*k,.27f,NULL));
+    }
+    assert(g->edges[5*L]==0xff && g->edges[6*L]==0xff && g->fences[5*L]==1);
+    g->fences[5*L]=0;
+    nav_cancel_paths();nav_set_path_owner(-1);
+}
+
 static void test_navigation(void)
 {
     NavGrid g = {0};
@@ -142,13 +286,41 @@ static void test_navigation(void)
     check_detour(&g,-1);
     check_detour(&g,1);
     memset(avoidFoot,0,sizeof avoidFoot);
+    test_wall(&g);
+    test_landing();
+}
+
+#include "route_progress.inc"
+static void test_progress(void)
+{
+    unsigned char flags[24]={0},edges[24]={0};
+    NavGrid g={0};g.phase=2;g.w=2;g.h=1;g.flags=flags;g.edges=edges;
+    assert(!grid_has_routes(&g));
+    memset(flags,NAV_WALKABLE,sizeof flags);
+    assert(!grid_has_routes(&g));
+    memset(edges,1,sizeof edges);assert(grid_has_routes(&g));
+    g.phase=1;assert(!grid_has_routes(&g));
+    assert(grid_build_budget(0,0)>grid_build_budget(1,0));
+    assert(grid_build_budget(0,1)<grid_build_budget(1,0));
+    RouteProgress r={0};float p[3]={0};
+    for (int j=0;j<42;j++) {
+        p[0]=j%2?.8f:0;
+        assert(!local_stall(&r,p,100+j*100,0));
+    }
+    assert(local_stall(&r,p,4300,0));
+    for (int j=0;j<80;j++) {p[0]+=.15f;assert(!local_stall(&r,p,4400+j*100,0));}
+    assert(!local_stall(&r,p,18000,0));
+    assert(exit_score(1,3,0,1,0)>exit_score(1,3,0,0,1));
 }
 
 int main(void)
 {
+    test_progress();
+    test_seat();
+    test_ride();
     test_speed();
     test_sharing();
     test_navigation();
-    puts("Driver speed, team routes and sync/queued navigation tests passed");
+    puts("Seat targeting, pickup, speed, team routes, clearance and navigation tests passed");
     return 0;
 }

@@ -69,6 +69,8 @@ int nav_find_path(const NavGrid *g, NavRayFn ray, float sx, float sy, float sz, 
 // Owner -1 selects synchronous console diagnostics.
 void nav_set_path_owner(int owner);
 void nav_walk_loop(int owner,const NavGrid *g,const float *point);
+// Horizontal sweep for a standing soldier. Output is the contact at floor level.
+int nav_foot_wall(NavRayFn ray,const float *from,const float *to,float halfWidth,float *contact);
 void nav_rescue_role(int owner,int team);
 void nav_process_paths(double maxMs);
 void nav_cancel_paths(void);

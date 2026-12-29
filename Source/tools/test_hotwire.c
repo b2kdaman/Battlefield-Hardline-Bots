@@ -26,16 +26,19 @@ typedef struct {
     ULONGLONG noRouteSince,cruiseAt;
 } Drive;
 static struct { unsigned frame; } host,*H=&host;
-static struct { int n; struct { int kind; float p[3]; } icons[1]; } jobs;
+static struct { int n; struct { int kind; float p[3]; } icons[2]; } jobs;
 static NavGrid *g_nav;
 static unsigned char *roadCosts;
 static int *g_roadComponent;
-static int joinOpen=1;
+static int joinOpen=1, fakeRoad;
 static float drive_yaw(Drive *d,void *v,ULONGLONG t) { return d->yaw; }
 static int drive_join_clear(const float *a,const float *b,float width,int deck) { return joinOpen; }
 static void jobs_scan(ULONGLONG t) {}
 static int road_point(const float *p,float radius,int cmp,int start,const float *avoid,float *q,float width)
-{ return -1; }
+{
+    if (!fakeRoad) return -1;
+    memcpy(q,p,12); return 0;
+}
 #include "hotwire_roll.inc"
 
 static void watchdog(void)
@@ -60,6 +63,43 @@ static void watchdog(void)
     assert(w.attempts==0);
     assert(drive_reverse_done(.8f,0,0,3,0,drive_shape("VAN")));
     assert(!drive_reverse_done(7,0,0,3,0,drive_shape("VAN")));
+}
+static void hybrid_checks(void)
+{
+    DriveShape car=drive_shape("SEDAN");
+    float old=drive_steer(.25f,.25f,0,2,0);
+    float curve=hw_steer(car,.25f,14,10,0,0);
+    assert(drive_hybrid_steer(car,.25f,.25f,14,2,0,0)==old);
+    assert(fabsf(drive_hybrid_steer(car,.25f,.25f,14,10,0,0)-curve)<.001f);
+    float mid=drive_hybrid_steer(car,.25f,.25f,14,5,0,0);
+    assert(old<mid && mid<curve);
+
+    // Downtown Conquest Small. The route length changes while the first
+    // waypoint stays almost perpendicular to a stationary vehicle.
+    float positions[][3]={{34,0,13},{26,0,-31}};
+    float errors[]={-1.45f,1.62f};
+    for (int j=0;j<2;j++) {
+        HotWatch w={0};
+        for (int k=0;k<=200;k++) {
+            int action=hw_watch(&w,positions[j],0,0,100+k*100);
+            assert(action==(k%50==0?k/50:0));
+            if (k==18) {
+                assert(drive_side_start(&w,errors[j],0,7,0,1900));
+                assert(!drive_side_start(&w,errors[j],4,7,0,1900));
+                assert(!drive_side_start(&w,.3f,0,7,0,1900));
+            }
+        }
+        assert(!hw_watch(&w,positions[j],0,1,20200));
+        assert(!drive_side_start(&w,errors[j],0,7,0,20200));
+    }
+    Drive d={0}; Bot b={0}; float from[3]={0};
+    fakeRoad=1; jobs.n=2;
+    jobs.icons[0].p[2]=-190; jobs.icons[1].p[2]=100;
+    assert(hw_long_goal(&b,&d,from,0,car,200));
+    assert(b.target[2]==100 && d.cruiseAt==4200);
+    jobs.n=0; fakeRoad=0;
+    assert(!hw_long_goal(&b,&d,from,0,car,300) && b.target[2]==100);
+    puts("Hybrid steering, Downtown side starts and Hotwire destination checks passed");
 }
 static void controls(void)
 {
@@ -135,7 +175,7 @@ static void site_test(const char *file,unsigned char *mask)
     float *origin=desert?van:downtown;
     DriveShape car=drive_shape(desert?"UTILITY_VAN_HW":"FUEL_TANKER_HW");
     Drive d={0}; Bot b={0};
-    d.yaw=desert?-2.5f:1.57f;
+    d.hot.hybrid=1; d.yaw=desert?-2.5f:1.57f;
     host.frame++;
     int ok=hw_roll(0,&b,&d,NULL,origin,car,mask,1000);
     host.frame++;
@@ -163,6 +203,7 @@ static void test_grid(const char *file)
         if (mask[k]!=1) continue;
         sampled++;
         Bot b={0}; Drive d={0}; float p[3];
+        d.hot.hybrid=1;
         nav_node_pos(g_nav,k,p); d.yaw=(k%31)*.2f;
         DriveShape car=drive_shape("UTILITY_VAN_HW");
         host.frame++;
@@ -196,7 +237,7 @@ static void test_grid(const char *file)
 }
 int main(int argc,char **argv)
 {
-    watchdog(); controls(); traffic_checks();
+    watchdog(); controls(); hybrid_checks(); traffic_checks();
     for (int i=1;i<argc;i++) test_grid(argv[i]);
     puts("Hotwire checks passed");
     return 0;

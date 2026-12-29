@@ -464,6 +464,8 @@ static int mapped_door_tick(Bot *b,void *soldier,const float *p,const float *aim
     }
     if(b->doorId<1 || b->doorId>mapDoorCount){b->doorId=0;return 0;}
     MapDoor *d=&mapDoors[b->doorId-1];
+    if(!d->remote && !b->doorAccess && !b->doorPressed && !b->doorHelper && t<b->doorUntil &&
+       yield_passage(b,FIELD(b->player,OFF_PLAYER_TEAM,int),1,b->doorId,p,d->gate,t))return 1;
     // Swinging leaves and players can obstruct the full-width clearance
     // probes even when the centre is open. Confirm actual passage by side.
     if(!d->remote && !b->doorAccess && b->doorPressed && !vault_gate(d) &&

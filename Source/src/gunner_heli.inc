@@ -29,8 +29,11 @@ static int air_line_ok(const float *a, const float *q)
 
 #define GUN_CANDS 512   // (48 filled up on the vehicle's own parts on 109 of 111 seats: the search never reached the objects it points to)
 #include "door_gun.inc"
+#include "seat_control.inc"
 typedef struct Gunner {
     DoorTrack door;
+    SeatTrack rider;
+    ULONGLONG boarded, riderLife;
     void *veh; int seat, phase; ULONGLONG at, fireSince, flipAt; unsigned hits0;
     ULONGLONG retestAt; int retests; void *pl; int nc, po[GUN_CANDS], po2[GUN_CANDS], off[GUN_CANDS]; unsigned char root[GUN_CANDS]; void *wobj[GUN_CANDS]; float yaw0[GUN_CANDS], fy0[GUN_CANDS], body0, d1[GUN_CANDS], prevY[GUN_CANDS], prevF[GUN_CANDS]; unsigned char dead[GUN_CANDS]; int pitchDone;
     int yawM, pitchM; float yawSign, pitchSign; int flip;
@@ -286,6 +289,29 @@ static void gun_diag(Gunner *g, Bot *b, void *v, int seat, ULONGLONG t, float er
     }
     g->daY = g->daP = 0; g->daN = g->daIn = g->daPin = g->daFire = 0;
 }
+// Never shoot at a cached position after a target died or went behind cover.
+static int ground_target(Gunner *g, int team, void *v, const float *eye, float *aim, float speed)
+{
+    void *pl=g->scanPl;
+    if (!pl || !player_present(pl)) return 0;
+    int side=FIELD(pl,OFF_PLAYER_TEAM,int);
+    if (!side || side==team) return 0;
+    void *ev=player_vehicle(pl,NULL), *soldier=ev?NULL:bot_soldier(pl);
+    const float *p=ev?veh_pos(ev):soldier?soldier_pos(soldier):NULL;
+    if (!p || ev==v) return 0;
+    memcpy(aim,p,12); aim[1]+=ev?1.f:1.1f;
+    if (!seat_clear(ray_cast,eye,aim,ev!=NULL)) return 0;
+    float d=dist2d(eye,aim), self[3]={0};
+    if (ev) veh_lead(ev,aim,d,speed);
+    else {
+        const float *vel=(const float *)((char *)soldier+OFF_SOLDIER_VELOCITY);
+        for (int k=0;k<3;k++) aim[k]+=vel[k]*d/speed;
+    }
+    veh_lead(v,self,d,speed);
+    for (int k=0;k<3;k++) aim[k]-=self[k];
+    return 1;
+}
+
 static int gunner_think(int i, Bot *b, void *v, int seat, int team)
 {
     ULONGLONG t = now_ms();
@@ -295,7 +321,9 @@ static int gunner_think(int i, Bot *b, void *v, int seat, int team)
     if (!vp) return 0;
     int door=(seat==1 || seat==2) && troop_transport(vehicle_name(v));
     if (door) b->why="calibrating door gun";
-    if (g->veh != v || g->seat != seat) { memset(g, 0, sizeof *g); g->veh = v; g->seat = seat; g->yawM = g->pitchM = -1; g->at = t; }
+    int ground=!name_is_air(vehicle_name(v));
+    if (ground) b->buttons |= BTN_SEAT_INPUT;
+    if (g->veh != v || g->seat != seat || g->phase>=20) { memset(g, 0, sizeof *g); g->veh = v; g->seat = seat; g->yawM = g->pitchM = -1; g->at = t; }
     // (log 2026-11-07, 0.3.12: every seat of a helicopter "found" the same part, 2 - 3 rad in 1.2 s: the rotor. Average error 1.57 rad, i.e. no relation to the target.) A gun is what stays still with
     // no input, moves on +1 and comes back on -1: anything else (rotors, wheels, other seats' guns) is out.
     if (g->phase == 0) { gun_collect(g, v, vp, b->player); g->body0 = gun_body_yaw(v); for (int c = 0; c < g->nc; c++) { g->prevY[c] = g->yaw0[c]; g->prevF[c] = g->fy0[c]; } g->phase = 4; g->at = t; return 1; }
@@ -315,7 +343,7 @@ static int gunner_think(int i, Bot *b, void *v, int seat, int team)
         g->body0 = gun_body_yaw(v); g->phase = 1; g->at = t; return 1;
     }
     if (g->phase == 1) {   // turning (0.4 s: about 1 rad, so the sign reads right; 1.2 s turned door guns 1.5 - 3 rad and the sign came out backwards)
-        b->turn = 1; b->buttons |= BTN_FIRE;
+        b->turn = 1; if (!ground) b->buttons |= BTN_FIRE;
         if (t - g->at < 250) return 1;
         float body = wrap_pi(gun_body_yaw(v) - g->body0);
         for (int c = 0; c < g->nc; c++) {
@@ -329,7 +357,7 @@ static int gunner_think(int i, Bot *b, void *v, int seat, int team)
         g->phase = 5; g->at = t; return 1;
     }
     if (g->phase == 5) {   // and back
-        b->turn = -1; b->buttons |= BTN_FIRE;
+        b->turn = -1; if (!ground) b->buttons |= BTN_FIRE;
         if (t - g->at < 250) return 1;
         float body = wrap_pi(gun_body_yaw(v) - g->body0), best = 0.15f, bestW = 0.025f, mostW = 0; int nd = 0, nW = 0, yawW = -1; float signW = 1;
         for (int c = 0; c < g->nc; c++) {
@@ -423,35 +451,41 @@ static int gunner_think(int i, Bot *b, void *v, int seat, int team)
             if (d + heavy0 >= best0 || d < 3) continue;
             float o0 = name_is_air(vehicle_name(v)) ? 6.0f : 3.0f;
             float s0[3] = { eye0[0] + (q[0] - eye0[0]) / d * o0, eye0[1] + (q[1] - eye0[1]) / d * o0, eye0[2] + (q[2] - eye0[2]) / d * o0 };
-            if (!gun_line_ok(s0, q)) continue;
+            if (ground ? !seat_clear(ray_cast,eye0,q,ev!=NULL) : !gun_line_ok(s0, q)) continue;
+            g->scanPl=pl;
             best0 = d + heavy0; memcpy(aim0, q, 12); found0 = 1; g->scanAir = ev && name_is_air(vehicle_name(ev)); if (g->scanAir) veh_lead(ev, aim0, d, 900);
         }
         g->scanFound = found0; if (found0) memcpy(g->scanAim, aim0, 12); if (g->scanAir) g->scanAt = t + 120; } else { found0 = g->scanFound; if (found0) memcpy(aim0, g->scanAim, 12); }
-        if (!found0) { g_gunNoTarget++; if (gun_trigger_lost(g, i, t)) { g_gunFiring++; b->buttons |= BTN_FIRE; } return 1; }
+        if (ground && found0 && !ground_target(g,team,v,eye0,aim0,900)) {
+            g->scanFound=g->trigOn=found0=0; g->scanAt=0;
+        }
+        if (!found0) { g_gunNoTarget++; if (!ground && gun_trigger_lost(g, i, t)) { g_gunFiring++; b->buttons |= BTN_FIRE; } return 1; }
         float err0 = wrap_pi(atan2f(aim0[0] - eye0[0], aim0[2] - eye0[2]) - g->estYaw);
         float u = fmaxf(-1, fminf(1, -err0 * 2));
         b->turn = u; g->estYaw = wrap_pi(g->estYaw - u * 2.0f * dt);
-        {   // a helicopter's seat, or a helicopter as the target: elevation by dead reckoning, +1 raises at about 1 rad/s
-            int inAir0 = name_is_air(vehicle_name(v)), usePitch0 = inAir0 || g->scanAir;
+        {   // Estimate barrel elevation when no direct reading is available.
+            int inAir0 = !ground;
             float wantP0 = atan2f(aim0[1] - eye0[1], fmaxf(1, dist2d(aim0, eye0))), perr0 = 0;
-            if (usePitch0) {
+            {
                 if (inAir0 && !g->scanAir && wantP0 > 0.1f) wantP0 = 0.1f;
                 float dtp = (t - g->pitchAt) / 1000.0f; if (dtp > 0.2f || dtp < 0) dtp = 0.2f; g->pitchAt = t;
                 g->estPitch = fmaxf(-1.2f, fminf(0.9f, g->estPitch + g->lastPitch * dtp));
                 perr0 = wantP0 - g->estPitch;
                 b->pitch = fmaxf(-1, fminf(1, perr0 * 3)); g->lastPitch = b->pitch;
-            } else b->pitch = 0;   /* (no elevation input - see below) */
+            }
             g_gunAiming++;
-            if (gun_trigger(g, i, t, err0, perr0, 0.35f, 0.25f)) { g_gunFiring++; b->buttons |= BTN_FIRE; }
+            float tol0=ground ? fminf(.16f,atanf(2.f/fmaxf(1,dist2d(eye0,aim0)))) : .35f;
+            if (gun_trigger(g, i, t, err0, perr0, tol0, ground?tol0:.25f)) { g_gunFiring++; b->buttons |= BTN_FIRE; }
+            if (ground) b->why=(b->buttons & BTN_FIRE) ? "firing mounted gun (estimated)" : "tracking with mounted gun (estimated)";
             if (door) b->why=(b->buttons & BTN_FIRE) ? "firing door gun (estimated)" : "tracking from door gun (estimated)";
-            gun_diag(g, b, v, seat, t, err0, perr0, g->estYaw, dist2d(aim0, eye0), 0.35f, 1);
+            gun_diag(g, b, v, seat, t, err0, perr0, g->estYaw, dist2d(aim0, eye0), tol0, 1);
         }
         return 1;
     }
     const float *ym = gun_mc(g, v, g->yawM), *pm = gun_mc(g, v, g->pitchM);
     if (!ym || !pm) {
         // A stale weapon reading used to leave this seat inert indefinitely.
-        if (door) {
+        if (door || ground) {
             g->yawM=g->pitchM=-1; g->estOk=0; g->scanAt=0; g->retestAt=t+3000;
             g->trigOn=g->pressed=0;
         }
@@ -503,7 +537,7 @@ static int gunner_think(int i, Bot *b, void *v, int seat, int team)
         // (the ray starts 2.5 m out along the line so the vehicle's own body doesn't block it)
         float o1 = name_is_air(vehicle_name(v)) ? 6.0f : 2.5f;
         float s0[3] = { eye[0] + (q[0] - eye[0]) / d * o1, eye[1] + (q[1] - eye[1]) / d * o1, eye[2] + (q[2] - eye[2]) / d * o1 };
-        if (!gun_line_ok(s0, q)) continue;
+        if (ground ? !seat_clear(ray_cast,eye,q,ev!=NULL) : !gun_line_ok(s0, q)) continue;
         best = d + heavy; memcpy(aim, q, 12); found = 1; g->scanPl = pl; g->scanAir = ev && name_is_air(vehicle_name(ev)); if (g->scanAir) veh_lead(ev, aim, d, 900);
     }
     g->scanFound = found; if (found) memcpy(g->scanAim, aim, 12); if (g->scanAir) g->scanAt = t + 120; } else { found = g->scanFound; if (found) memcpy(aim, g->scanAim, 12); }
@@ -511,10 +545,15 @@ static int gunner_think(int i, Bot *b, void *v, int seat, int team)
         door_reading(i,v,seat,t,0);
         if (!found) g->door.target=NULL;
     }
-    if (!found) { g->fireSince = 0; g_gunNoTarget++; if (gun_trigger_lost(g, i, t)) { g_gunFiring++; b->buttons |= BTN_FIRE; } return 1; }
+    if (!found) { g->fireSince = 0; g_gunNoTarget++; if (!ground && gun_trigger_lost(g, i, t)) { g_gunFiring++; b->buttons |= BTN_FIRE; } return 1; }
     AimLearn *al = al_seat(v, seat); int alBand = al_band(dist2d(aim, eye));
     float alLead = al && g_aimLearn ? al->b[alBand].v[0] : 1, alUp = al && g_aimLearn ? al->b[alBand].v[1] : 0, alYaw = al && g_aimLearn ? al->b[alBand].v[2] : 0;   // (learned trims only with AimLearn=1)
-    if (g->scanPl) {   // (the tester 2026-11-07: "the MGs shoot but aren't hitting") the sight line is checked 4 times a second, but where the target is: every frame, led by the shot's flight time, with this vehicle's own movement taken off
+    if (ground) {
+        if (!ground_target(g,team,v,eye,aim,900.f/fmaxf(.3f,alLead))) {
+            g->scanFound=g->trigOn=0; g->scanAt=0; return 1;
+        }
+        aim[1]+=alUp;
+    } else if (g->scanPl) {   // (the tester 2026-11-07: "the MGs shoot but aren't hitting") the sight line is checked 4 times a second, but where the target is: every frame, led by the shot's flight time, with this vehicle's own movement taken off
         int there = 0; for (int j = 0; j < g_playerCount && !there; j++) there = g_players[j] == g->scanPl;
         void *ev2 = there ? player_vehicle(g->scanPl, NULL) : NULL; const float *q2 = NULL; float dy2 = 1.1f;
         if (ev2) { q2 = veh_pos(ev2); dy2 = 1.0f; } else if (there) { void *s2 = bot_soldier(g->scanPl); if (s2) q2 = soldier_pos(s2); }
@@ -529,7 +568,7 @@ static int gunner_think(int i, Bot *b, void *v, int seat, int team)
         }
     }
     float want = atan2f(aim[0] - eye[0], aim[2] - eye[2]), have = atan2f(fx, fz), err = wrap_pi(want - have + alYaw);
-    if (al && !arcRetry && arc_blocked(al, want - bodyY)) { g->scanAt = 0; g->scanFound = 0; g_gunNoTarget++; if (gun_trigger_lost(g, i, t)) { g_gunFiring++; b->buttons |= BTN_FIRE; } return 1; }   // (it left the arc: the next one)
+    if (al && !arcRetry && arc_blocked(al, want - bodyY)) { g->scanAt = 0; g->scanFound = 0; g_gunNoTarget++; if (!ground && gun_trigger_lost(g, i, t)) { g_gunFiring++; b->buttons |= BTN_FIRE; } return 1; }   // (it left the arc: the next one)
     float wantP = atan2f(aim[1] - eye[1], dist2d(aim, eye)), haveP = asinf(fmaxf(-1, fminf(1, fy))), perr;
     if (g->pitchBlind) {
         float dtp = (t - g->pitchAt) / 1000.0f; if (dtp > 0.2f) dtp = 0.2f; g->pitchAt = t;
@@ -549,13 +588,9 @@ static int gunner_think(int i, Bot *b, void *v, int seat, int team)
         float u = fabsf(err) < 0.004f ? 0 : fmaxf(-1, fminf(1, err * (fabsf(err) < 0.1f ? 2.0f : 3.0f)));
         b->turn = g->yawSign * u;
     }
-    // (the tester 2026-11-01, twice: "gunners still shoot the sky" - the barrel matrix and the input sign are found wrong too often
-    // and the loop then drives the gun all the way up) no elevation input: the gun stays level as it was when manned
-    // (the tester 2026-11-07: "gunners on choppers are not shooting, they should be aiming downwards") that rule kept every helicopter gun level, and it only
-    // fired at what was within 20 degrees of level: nothing, from the air. A helicopter's seat, or a helicopter as the target, does elevate. Below the
-    // horizon unless it is aiming at an aircraft. The sign found is checked: the error growing under a firm input for 1.5 s flips it, once.
-    int inAir = name_is_air(vehicle_name(v)), usePitch = inAir || g->scanAir || !g->pitchBlind;
-    if (usePitch) {
+    // Ground guns also need to follow changes of elevation on slopes.
+    int inAir = !ground;
+    {
         if (inAir && !g->scanAir && wantP > 0.1f) wantP = 0.1f;
         perr = wantP - haveP;
         b->pitch = fmaxf(-1, fminf(1, g->pitchSign * perr * 4)); g->lastPitch = g->pitchBlind ? g->pitchSign * b->pitch : 0;
@@ -581,6 +616,7 @@ static int gunner_think(int i, Bot *b, void *v, int seat, int team)
         float dd = fmaxf(1, dist2d(aim, eye)), cone = fmaxf(0.05f, fminf(0.3f, atanf(10.0f / dd))), tolP = g->pitchBlind ? 0.5f : cone;   // (30 m at the target, 7 to 24 degrees)
         g_gunAiming++;
         // Near the target by its own transform: 14 m off, 4.6 to 11 degrees (8 m stopped them firing: 1 - 2% of frames) (0.22 rad was 44 m off at 200 m). No firing on yaw alone.
+        if (ground) cone=tolP=fminf(.14f,atanf((g->pitchBlind?1.7f:1.f)/dd));
         float tolY = cone;
         // Is the gun's forward row the right way round? 10 s of real firing within 150 m with no hit on anyone: the other way, twice at most
         if (dd < 150 && fabsf(err) < tolY && fabsf(perr) < tolP) {
@@ -593,6 +629,7 @@ static int gunner_think(int i, Bot *b, void *v, int seat, int team)
             }
         }
         if (gun_trigger(g, i, t, err, perr, tolY, tolP)) { g_gunFiring++; b->buttons |= BTN_FIRE; static ULONGLONG fa; if (t >= fa) { fa = t + 5000; H->log("gunner: %s in %s fires at %s, %.0f m away, %.2f rad", (char *)b->player + OFF_PLAYER_NAME, vehicle_name(v), g->scanAir ? "a helicopter" : "a target", dd, wantP); } }
+        if (ground) b->why=(b->buttons & BTN_FIRE) ? "firing mounted gun" : "tracking with mounted gun";
         if (door) {
             if (b->buttons & BTN_FIRE) {
                 g->door.target=NULL;
@@ -616,21 +653,7 @@ static int gunner_think(int i, Bot *b, void *v, int seat, int team)
         }
         return 1;
     }
-    b->pitch = 0; g->lastPitch = 0; (void)perr;
-    g_gunAiming++;
-    gun_arc_tick(g, al, b, v, seat, t, have, err, haveP, 0, 0);
-    { int fireNow = gun_trigger(g, i, t, err, wantP, 0.22f, 0.35f); if (fireNow) b->buttons |= BTN_FIRE; gun_diag(g, b, v, seat, t, err, wantP, wrap_pi(have - bodyY), dist2d(aim, eye), 0.22f, 0); }
-    if (b->buttons & BTN_FIRE) {   /* (the gun level: fire at what is near its height) */   /* (was 0.1: they hardly ever fired) */
-        g_gunFiring++;
-        if (!g->fireSince) { g->fireSince = t; g->hits0 = g_hitsBy[i]; }
-        if (0 && t - g->fireSince > 6000 && g_hitsBy[i] == g->hits0 && t > g->flipAt) {
-            g->flip = !g->flip; g->flipAt = t + 8000; g->fireSince = 0;
-            H->log("gunner: %s - 6 s of fire, no hits: the gun's forward row taken the other way (%d)", (char *)b->player + OFF_PLAYER_NAME, g->flip);
-        }
-    } else if (fabsf(err) > 0.4f) g->fireSince = 0;
-    return 1;
 }
-
 
 // Passengers who keep their soldier (cars' and bikes' back seats, side seats: the tester 2026-11-07 "my passenger was aiming the wrong way"). soldier_yaw reads the soldier's body rotation, which in a seat need not
 // follow the aim. Each seat is measured: 0.5 s of +1 turn and back. Whichever follows the input is used: the body row (a world direction) or the soldier's heading field. The field may be relative to the vehicle
@@ -644,12 +667,26 @@ static int pax_think(int i, Bot *b, void *soldier, void *v, int team)
     ULONGLONG t = now_ms();
     int seat = FIELD(b->player, OFF_PLAYER_ENTRY_INDEX, int);
     Gunner *g = &g_gun[i];
-    if (g->veh != v || g->seat != seat || !g->pitchDone) {
-        if (g->veh != v || g->seat != seat) { memset(g, 0, sizeof *g); g->veh = v; g->seat = seat; g->at = t; g->phase = 20; g->body0 = gun_body(v); g->yaw0[0] = pax_row(soldier); g->yaw0[1] = pax_field(soldier); }
+    int ground=!name_is_air(vehicle_name(v));
+    int fresh=g->veh!=v || g->seat!=seat || g->phase<20 ||
+              g->boarded!=b->seatedSince || g->riderLife!=b->spawnAt;
+    if (ground) {
+        b->turn=b->pitch=0; b->action=0; b->buttons|=BTN_SEAT_INPUT;
+        if (fresh || t-b->seatedSince<150) b->buttons|=BTN_PRIMARY;
+    }
+    if (fresh || !g->pitchDone) {
+        if (fresh) { memset(g, 0, sizeof *g); g->boarded=b->seatedSince; g->riderLife=b->spawnAt;
+            g->veh = v; g->seat = seat; g->at = t; g->phase = 20; g->body0 = gun_body(v); g->yaw0[0] = pax_row(soldier); g->yaw0[1] = pax_field(soldier); }
         float body = wrap_pi(gun_body(v) - g->body0);
         if (g->phase == 20) { b->turn = 1; if (t - g->at < 500) return 1; g->d1[0] = wrap_pi(pax_row(soldier) - g->yaw0[0] - body); g->d1[1] = wrap_pi(pax_field(soldier) - g->yaw0[1]); g->phase = 21; g->at = t; return 1; }
         b->turn = -1; if (t - g->at < 500) return 1;
         float r = g->d1[0], f = g->d1[1];
+        // If the first sweep started against a stop, use the return
+        // sweep, with sign reversed, before giving up on this seat.
+        if (ground && fabsf(r)<=.15f)
+            r=wrap_pi(r-wrap_pi(pax_row(soldier)-g->yaw0[0]-body));
+        if (ground && fabsf(f)<=.15f)
+            f=wrap_pi(f-wrap_pi(pax_field(soldier)-g->yaw0[1]));
         g->yawM = fabsf(r) > 0.15f ? PAX_ROW : fabsf(f) > 0.15f ? PAX_FIELD : 0;
         g->yawSign = (g->yawM == PAX_ROW ? r : f) > 0 ? 1.0f : -1.0f;
         g->pitchDone = 1; g->phase = 22;
@@ -657,12 +694,19 @@ static int pax_think(int i, Bot *b, void *soldier, void *v, int team)
         H->log("paxaim: %s in %s seat %d: aim %s (body row moved %+.2f, heading field %+.2f on 0.5 s of input)", (char *)b->player + OFF_PLAYER_NAME, vehicle_name(v), seat, g->yawM == PAX_ROW ? "follows the body row" : g->yawM == PAX_FIELD ? "follows the heading field" : "not readable: this seat isn't aimed", r, f);
         return 1;
     }
-    if (!g->yawM) return 0;
+    if (!g->yawM) {
+        if (!ground) return 0;
+        // A window stop can prevent travel during the first half of calibration.
+        if (t-g->at>2500) g->phase=0;
+        return 1;
+    }
     AimLearn *al = NULL; { char key[48]; snprintf(key, sizeof key, "%s_pax%d", vehicle_name(v), seat); if (g_aimLearn) al = al_find(key, 1); }
     const float *p = soldier_pos(soldier); float eye[3] = { p[0], p[1] + 1.6f, p[2] }, bodyY = gun_body(v);
-    float aim[3]; int found = 0, arcRetry = gun_arc_retry(i, t);
+    float have = g->yawM == PAX_ROW ? pax_row(soldier) : wrap_pi(pax_field(soldier) + (g->flip ? 0 : bodyY));
+    float aim[3]; int found = 0, arcRetry = gun_arc_retry(i, t), vehicleTarget=0;
+    void *previous=g->scanPl;
     if (t >= g->scanAt) {
-        g->scanAt = t + 250; float best = 150; g->scanPl = NULL;
+        g->scanAt = t + (ground?160:250); float best = ground?200.f:150.f; g->scanPl = NULL;
         for (int j = 0; j < g_playerCount; j++) {
             void *pl = g_players[j]; int pt = FIELD(pl, OFF_PLAYER_TEAM, int);
             if (!pt || pt == team || (pl == g->banPl && t < g->banUntil)) continue;
@@ -670,39 +714,62 @@ static int pax_think(int i, Bot *b, void *soldier, void *v, int team)
             if (ev) { const float *pp = veh_pos(ev); if (!pp) continue; memcpy(q, pp, 12); q[1] += 1.0f; }
             else { void *ss = bot_soldier(pl); if (!ss) continue; memcpy(q, soldier_pos(ss), 12); q[1] += 1.15f; }
             float dx = q[0] - eye[0], dy = q[1] - eye[1], dz = q[2] - eye[2], d = sqrtf(dx * dx + dy * dy + dz * dz);
-            if (d >= best || d < 2) continue;
-            if (al && !arcRetry && arc_blocked(al, atan2f(dx, dz) - bodyY)) continue;
+            float score=ground ? seat_score(d,atan2f(dx,dz)-have,pl==previous) : d;
+            if (d>=150 || d<2 || score>=best || ev==v) continue;
+            if (!ground && al && !arcRetry && arc_blocked(al, atan2f(dx, dz) - bodyY)) continue;
             float s0[3] = { eye[0] + dx / d * 2.5f, eye[1] + dy / d * 2.5f, eye[2] + dz / d * 2.5f };
-            if (ev ? !air_line_ok(s0, q) : !gun_line_ok(s0, q)) continue;
-            best = d; g->scanPl = pl;
+            if (ground ? !seat_clear(ray_cast,eye,q,ev!=NULL) :
+                (ev ? !air_line_ok(s0,q) : !gun_line_ok(s0,q))) continue;
+            best = score; g->scanPl = pl;
         }
-        if (g->scanPl && g->scanPl != g->daTgt) { g->daTgt = g->scanPl; g->seenAt = t; }
+        if (g->scanPl && g->scanPl != g->daTgt) { g->daTgt = g->scanPl; g->seenAt = t; g->rider.sampleAt=0; }
     }
     if (g->scanPl) {
         int there = 0; for (int j = 0; j < g_playerCount && !there; j++) there = g_players[j] == g->scanPl;
         void *ev = there ? player_vehicle(g->scanPl, NULL) : NULL; const float *q2 = NULL; float dy2 = 1.15f; void *es = NULL;
         if (ev) { q2 = veh_pos(ev); dy2 = 1.0f; } else if (there && (es = bot_soldier(g->scanPl))) q2 = soldier_pos(es);
-        if (q2) {
+        if (q2 && FIELD(g->scanPl,OFF_PLAYER_TEAM,int)>0 && FIELD(g->scanPl,OFF_PLAYER_TEAM,int)!=team) {
             aim[0] = q2[0]; aim[1] = q2[1] + dy2; aim[2] = q2[2]; found = 1;
+            vehicleTarget=ev!=NULL;
             float d0 = sqrtf((aim[0] - eye[0]) * (aim[0] - eye[0]) + (aim[1] - eye[1]) * (aim[1] - eye[1]) + (aim[2] - eye[2]) * (aim[2] - eye[2]));
             if (ev) veh_lead(ev, aim, d0, 600);
-            else { const float *ve = (const float *)((char *)es + OFF_SOLDIER_VELOCITY); float tf = d0 / 600.0f + 0.08f; aim[0] += ve[0] * tf; aim[1] += ve[1] * tf; aim[2] += ve[2] * tf; }
+            else { const float *ve = (const float *)((char *)es + OFF_SOLDIER_VELOCITY); float tf = d0 / 600.0f + (ground?.025f:.08f); aim[0] += ve[0] * tf; aim[1] += ve[1] * tf; aim[2] += ve[2] * tf; }
             { float self[3] = { 0, 0, 0 }; veh_lead(v, self, d0, 600); aim[0] -= self[0]; aim[1] -= self[1]; aim[2] -= self[2]; }
-            float wob = (4 - g_set.difficulty) * 0.4f; aim[0] += wob * sinf(t / 700.0f); aim[2] += wob * cosf(t / 900.0f);   // (the lower difficulties miss more)
+            float wob = (4 - g_set.difficulty) * (ground?.15f:.4f); aim[0] += wob * sinf(t / 700.0f); aim[2] += wob * cosf(t / 900.0f);   // (the lower difficulties miss more)
         }
     }
-    if (!found) { g->scanPl = NULL; b->turn = 0; b->pitch = 0; return 1; }
+    if (!found) { g->scanPl = g->daTgt = NULL; b->turn = 0; b->pitch = 0; return 1; }
     float d = fmaxf(1, dist2d(aim, eye)), want = atan2f(aim[0] - eye[0], aim[2] - eye[2]);
-    float have = g->yawM == PAX_ROW ? pax_row(soldier) : wrap_pi(pax_field(soldier) + (g->flip ? 0 : bodyY));
     float err = wrap_pi(want - have);
     b->turn = fmaxf(-1, fminf(1, g->yawSign * err * 3));
     if (fabsf(b->turn) > 0 && fabsf(b->turn) < 0.06f && fabsf(err) * d > 0.3f) b->turn = b->turn < 0 ? -0.06f : 0.06f;
     float el = view_elevation(soldier), perr = 0;
     if (el == el) { perr = atan2f(aim[1] - eye[1], d) - el; b->pitch = fmaxf(-1, fminf(1, g_pvUp * perr * 3.0f)); } else b->pitch = 0;
-    gun_arc_tick(g, al, b, v, seat, t, have, err, 0, 0, 0);
-    if (!g->scanPl) return 1;   // (out of reach, just found: the next one)
-    int on = fabsf(err) * d < 5 && fabsf(perr) * d < 5;
-    if (on && t - g->seenAt > (ULONGLONG)(bot_skill(i)->reaction * 1000) && (t % 1600) < 1100 && (H->frame & 3) != 3) { b->buttons |= BTN_FIRE; g->fireS += 1; }
+    int on,press;
+    const Profile *skill=bot_skill(i);
+    unsigned reaction=(unsigned)(skill->reaction*1000);
+    if (ground) {
+        float elevation=atan2f(aim[1]-eye[1],d);
+        on=seat_aligned(d,err,perr,vehicleTarget,isfinite(el),elevation);
+        if (seat_stalled(&g->rider,t,wrap_pi(have-bodyY),isfinite(el)?el:0,err,perr,on)) {
+            g->banPl=g->scanPl; g->banUntil=t+2200;
+            g->scanPl=g->daTgt=NULL; g->scanAt=0;
+            b->turn=b->pitch=0; b->why="switching passenger target";
+            return 1;
+        }
+        b->why="tracking from window";
+        press=on && seat_burst(t-g->seenAt,reaction,skill->burstMs,skill->pauseMs);
+        if (press && !seat_clear(ray_cast,eye,aim,vehicleTarget)) {
+            press=0; g->scanAt=0; b->why="window obstructed";
+        }
+        if (press && (H->frame & 3)!=3) b->why="firing from window";
+    } else {
+        gun_arc_tick(g, al, b, v, seat, t, have, err, 0, 0, 0);
+        if (!g->scanPl) return 1;
+        on=fabsf(err)*d<5 && fabsf(perr)*d<5;
+        press=on && t-g->seenAt>reaction && (t%1600)<1100;
+    }
+    if (press && (H->frame & 3)!=3) { b->buttons|=BTN_FIRE; g->fireS+=1; }
     unsigned hits = g_hitsBy[i] + g_vehHitsBy[i];
     if (g->yawM == PAX_FIELD && g->rowFlips < 3) {   // relative or absolute? A hit settles it
         if (hits != g->rowHits && g->fireS > 0) { g->rowFlips = 3; if (al) { al->known = 1; al->flip = g->flip; g_alDirty = 1; } H->log("paxaim: %s seat %d: a hit - its aim is %s", vehicle_name(v), seat, g->flip ? "absolute" : "relative to the vehicle"); }

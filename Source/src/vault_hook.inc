@@ -84,6 +84,11 @@ static void vault_bot_tick(int i, ULONGLONG t)
     const float *a = g_vs[i].from, *b = g_vs[i].to;
     float along = (p[0] - a[0]) * (b[0] - a[0]) + (p[2] - a[2]) * (b[2] - a[2]), len2 = (b[0] - a[0]) * (b[0] - a[0]) + (b[2] - a[2]) * (b[2] - a[2]);
     if (along > len2 * 0.6f && p[1] > b[1] - 0.5f) { g_vhKept++; g_vs[i].moving = 0; m->vaultLand[0] = m->vaultLand[2] = 0; return; }
+    // Never extend a short jump beyond the bin into the wall. The yard
+    // controller measures the landing and reacquires a lane after a miss.
+    if(beatExit[i].jumping && beatExit[i].life==s){
+        g_vs[i].moving=0;m->vaultLand[0]=m->vaultLand[2]=0;return;
+    }
     if (g_vs[i].retries < VAULT_RETRIES && dist2d(p, b) < 4.5f) {   // put back or stopped short: again, from where it is now, higher each go
         g_vs[i].retries++; g_vhRetried++;
         {   // a little further in each go, if there is floor there: a landing on the very edge catches the body's width

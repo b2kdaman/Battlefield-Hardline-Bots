@@ -152,10 +152,7 @@ static int parachute_tick(int i, Bot *b, void *soldier, const float *pos, ULONGL
         float error = wrap_pi(want - soldier_yaw(soldier));
         b->fwd = fmaxf(0, cosf(error)); b->strafe = g_strafeSign*sinf(error);
         if (d < 2.0f && fabsf(error) < 0.65f) { b->buttons |= BTN_JUMP; b->action = PP_ACT_JUMP; }   // jump off rather than step (clears railings / sills)
-        if (c->glass) {   // a window pane between it and the drop: knife it when it's in reach
-            float a1[3] = { pos[0], pos[1] + 1.2f, pos[2] }, a2[3] = { pos[0] + c->dir[0] * 1.6f, pos[1] + 1.2f, pos[2] + c->dir[1] * 1.6f };
-            if (ray_cast(a1, a2, NULL, NULL)) { b->buttons |= BTN_MELEE; if (((t / 400) & 1)) b->buttons |= BTN_FIRE; }
-        }
+        if(c->glass && fabsf(error)<.32f && try_pane(pos,soldier_yaw(soldier),t))b->buttons|=BTN_MELEE;
         return 1;
     }
     // should it jump? target far below and far away, and walking there is no good

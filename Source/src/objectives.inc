@@ -33,12 +33,16 @@ static void *g_flagGroundCp[MAX_CPS];
 static int g_flagRaw[MAX_CPS], g_flagStable[MAX_CPS], g_flagStableSet[MAX_CPS];
 static ULONGLONG g_flagRawAt[MAX_CPS];
 static float g_flagGroundY[MAX_CPS];
+static ULONGLONG groundRetry[MAX_CPS];
 
+#include "approach_runtime.inc"
 #include "team_plan.inc"
 static void team_reset(void)
 {
     memset(plans,0,sizeof plans);
     memset(g_flagStableSet,0,sizeof g_flagStableSet);
+    memset(accessPoints,0,sizeof accessPoints);
+    memset(groundRetry,0,sizeof groundRetry);
     memset(g_flagGroundCp,0,sizeof g_flagGroundCp);
     memset(g_defendChooseAt,0,sizeof g_defendChooseAt);
     memset(g_defendUntilFlag,0,sizeof g_defendUntilFlag);
@@ -69,14 +73,17 @@ static void flags_survey(void)
         memcpy(fi->pos, (char *)g_cps[f] + OFF_CP_POSITION, 12);
         // The flag's position is the centre of its capture sphere, often metres above the floor (Museum: no grid node
         // within 3 m of it, so no route led there). Use the floor under it: a ray straight down, once per flag.
-        if (g_flagGroundCp[f] != g_cps[f]) {
+        if (g_flagGroundCp[f] != g_cps[f] && now_ms()>=groundRetry[f]) {
+            groundRetry[f]=now_ms()+900;
             float a[3] = { fi->pos[0], fi->pos[1] + 1.0f, fi->pos[2] }, b[3] = { fi->pos[0], fi->pos[1] - 40.0f, fi->pos[2] }, h[3];
-            g_flagGroundY[f] = ray_cast(a, b, h, NULL) ? h[1] : fi->pos[1];
-            if (g_rayCaster) g_flagGroundCp[f] = g_cps[f];
+            int hit=ray_cast(a,b,h,NULL);
+            g_flagGroundY[f]=hit?h[1]:fi->pos[1];
+            if(g_rayCaster && hit && g_nav && !g_navBuilding)g_flagGroundCp[f]=g_cps[f];
         }
         fi->pos[1] = g_flagGroundY[f];
         fi->radius = FIELD(g_cps[f], OFF_CP_RADIUS, float);
         if (!(fi->radius > 2 && fi->radius < 80)) fi->radius = 15;
+        access_survey(f,fi);
         flag_population(fi->pos,fi->friends);
         fi->enemies[1] = fi->friends[2];
         fi->enemies[2] = fi->friends[1];
@@ -209,15 +216,16 @@ static void flag_mill(Bot *b, int f, ULONGLONG t, float spread)
         // milled within 6 m of the centre). Best of 8 spots up to 12 m out: furthest from other players and the spots
         // teammates already picked, a little bonus next to a wall / object (cover).
         float rmax = fminf(fi->radius * spread, 20.0f), best[3], bestScore = -1e9f;
-        memcpy(best, fi->pos, 12);
+        const float *entry=access_target(f,0);
+        memcpy(best,entry,12);
         for (int k = 0; k < 8; k++) {
             unsigned rnd = b->seed * 2654435761u ^ (unsigned)(t / 7) * 40503u ^ (unsigned)k * 2246822519u;
             rnd ^= rnd >> 16; rnd *= 0x7feb352du; rnd ^= rnd >> 15;
             float r = rmax * sqrtf((float)(rnd % 1000) / 1000.0f), a = (float)((rnd >> 10) % 628) / 100.0f;
-            float pt[3] = { fi->pos[0] + r * sinf(a), fi->pos[1], fi->pos[2] + r * cosf(a) };
+            float pt[3] = { fi->pos[0] + r * sinf(a), entry[1], fi->pos[2] + r * cosf(a) };
             if (g_nav && !g_navBuilding && !nav_snap(g_nav, pt[0], pt[1], pt[2], pt)) continue;
             // Cover belongs to the flag floor, including multi-storey garages.
-            if(fabsf(pt[1]-fi->pos[1])>1.6f)continue;
+            if(fabsf(pt[1]-entry[1])>1.6f)continue;
             if (soldier_in_pit(pt)) continue;   // (not down in a pit / an empty pool: mp_hills' D flag had 6 bots stuck in one)
             float nearest = 30;
             for (int j = 0; j < g_playerCount; j++) {
@@ -285,7 +293,7 @@ static int ordered_flag(Bot *b, int team, const float *pos, ULONGLONG t)
     else {
         if (b->targetFlag != flag) b->npts = 0;
         b->targetFlag = flag;
-        memcpy(b->target, g_fi[flag].pos, 12);
+        memcpy(b->target, foot_entry(b,flag), 12);
     }
     return 1;
 }
@@ -344,7 +352,7 @@ static int objective_flags(int i, Bot *b, int team, const float *pos)
             }
             flag_vote(i, team, best);
             if (in_area(pos, &g_fi[best], 0.8f)) flag_mill(b, best, t, 0.6f);
-            else { if (b->targetFlag != best) b->npts = 0; b->targetFlag = best; memcpy(b->target, g_fi[best].pos, 12); }
+            else { if (b->targetFlag != best) b->npts = 0; b->targetFlag = best; memcpy(b->target, foot_entry(b,best), 12); }
             return 1;
         }
     }
@@ -369,7 +377,7 @@ static int objective_flags(int i, Bot *b, int team, const float *pos)
         if (best >= 0) {
             flag_vote(i, team, best);
             if (in_area(pos, &g_fi[best], 0.6f)) flag_mill(b, best, t, 0.45f);   // capturing: stay in
-            else { if (b->targetFlag != best) b->npts = 0; b->targetFlag = best; memcpy(b->target, g_fi[best].pos, 12); flank_target(b, best, pos); }
+            else { if (b->targetFlag != best) b->npts = 0; b->targetFlag = best; memcpy(b->target, foot_entry(b,best), 12); flank_target(b, best, pos); }
             return 1;
         }
     }
@@ -378,7 +386,7 @@ static int objective_flags(int i, Bot *b, int team, const float *pos)
     int k = (int)((b->seed + t / 30000) % (unsigned)total);
     for (int f = 0; f < g_cpCount; f++) if (g_fi[f].ok && k-- == 0) {
         if (dist2d(pos, g_fi[f].pos) < g_fi[f].radius) flag_mill(b, f, t, 0.8f);
-        else { if (b->targetFlag != f) b->npts = 0; b->targetFlag = f; memcpy(b->target, g_fi[f].pos, 12); }
+        else { if (b->targetFlag != f) b->npts = 0; b->targetFlag = f; memcpy(b->target, foot_entry(b,f), 12); }
         return 1;
     }
     return 0;

@@ -86,4 +86,4 @@ cl /nologo /O2 /Gy /W3 /D_CRT_SECURE_NO_WARNINGS /Isrc /Foout\ /Fe:out\hotwire_p
 .\out\hotwire_probe.exe --trace 18 "$server\Thugbot_learned\mp_downtown.vroutes"
 ```
 
-The trace emits policy, time, X, Z and lateral error after the `xy` tag. Policy −1 identifies a route waypoint with its index in the time column. Policies 0, 1, 2 and 3 are heading, pursuit, preview and the patched controller. The log tool reads all Hotwire sessions present at run time, so a growing log will change the totals.
+The trace emits policy, time, X, Z and lateral error after the `xy` tag. Policy −1 identifies a route waypoint with its index in the time column. Policies 0 through 4 are heading, pursuit, preview, the patched controller and the hybrid. The log tool reads all Hotwire sessions present at run time, so a growing log will change the totals.

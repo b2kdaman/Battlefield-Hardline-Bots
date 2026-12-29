@@ -1,8 +1,25 @@
 # Hotwire driving, patches 11–14
 
-The candidate is built in `out/ThugbotCore.dll`. These changes apply to the driver of a marked `_HW` ground vehicle during Hotwire. Unmarked cars retain their pursuit and passenger logic. The [research notes](HOTWIRE-RESEARCH.md) describe the original stalls and the planned live comparison.
+The candidate is built in `out/ThugbotCore.dll`. The original four patches apply to the driver of a marked `_HW` ground vehicle during Hotwire. Unmarked cars retain their pursuit and passenger logic. The [research notes](HOTWIRE-RESEARCH.md) describe the original stalls and the planned live comparison.
 
-## Controls and diagnostics
+## Hybrid follow-up
+
+The default `HybridDriving=1` now shares steering and recovery across ordinary ground vehicles and marked Hotwire drivers. Conquest keeps its flag, dismount and interception orders. A marked car starts with a distant forward objective when available, using saved roads or the regular road search. The rolling planner handles missing markers, failed routes and short remaining legs. Predictive traffic remains limited to marked Hotwire drivers.
+
+Heading control handles low speeds. Cars and motorcycles blend into curvature steering between 3 and 8 m/s, vans and trucks between 1 and 3 m/s. After 1.8 seconds of little movement with a close waypoint roughly beside the vehicle, the driver can reverse briefly to line up. This uses the existing rear, side and ground checks. The independent five-second progress check still runs across route changes. The log records the settings on load and recovery actions on ordinary vehicles.
+
+| HybridDriving | HotwireDriving | Ordinary road vehicles | Marked Hotwire cars |
+|---|---|---|---|
+| 1 | 1 | Hybrid | Hybrid |
+| 0 | 1 | Original | Patches 11–14 |
+| 1 | 0 | Hybrid | Original |
+| 0 | 0 | Original | Original |
+
+These settings belong under `[Thugbot]` in the server's `Thugbot.ini`. An absent setting defaults to 1. Compare fresh rounds with the same map, roster and difficulty.
+
+The Downtown Conquest Small log showed repeated low-speed samples near X 34, Z 13 and X 26, Z −31 with the first target nearly perpendicular. The new tests reproduce the steering angles and the absence of progress. They do not reproduce the server's collision geometry. In 1,107 fixed-route simulations the hybrid and the previous curvature controller each completed 1,095 trials and exceeded 4 m error 45 times. The original heading controller completed 1,092 and exceeded 4 m error 66 times. All 256 sampled road searches on the Downtown and Projects Conquest Small grids succeeded. Live recovery rates still need a match comparison.
+
+## Original patch controls and diagnostics
 
 The new defaults under `[Thugbot]` are `HotwireDriving=1` and `HotwireTrace=0`. Vehicle use still follows the existing `Vehicles` setting. Set `HotwireDriving=0` for the original driver. Compare fresh rounds so both start with empty route and traffic state.
 
