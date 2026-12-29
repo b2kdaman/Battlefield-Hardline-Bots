@@ -471,6 +471,9 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
     int airlift = shuttle || dropping || (c->roofOrder && c->roofOrder == b->targetFlag + 1 && !attack);
     int detour = t - h->startAt > 5000 && agl > 10 && (!firing || airlift) && transport_detour(c, p, aim, b->targetFlag, t);
     if (detour) { dist = dist2d(p, aim); want = fmaxf(want, fmaxf(ground + 22, aim[1])); b->why = "flying around building"; }
+    // Leave room for a faster level transit before descending at the drop.
+    if(!detour && !covering && !firing && dist>105 && c->gndHit)
+        want=fmaxf(want,ground+25+fminf(10,(dist-105)*.15f));
     float dx = aim[0] - p[0], dz = aim[2] - p[2];
     if (dropping && dist < 38) {
         dx -= c->vx * 1.8f; dz -= c->vz * 1.8f;
@@ -525,7 +528,7 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
                 blockedAhead = 0;
         }
         c->driftBlocked=!attack && sp>3 && agl>12 &&
-            !flight_lane_clear(p,atan2f(c->vx,c->vz),fminf(65,sp*sp/7+5));
+            !flight_lane_clear(p,atan2f(c->vx,c->vz),fminf(125,sp*sp/7+5));
         c->obsBlocked = blockedAhead; c->obsTop = top; }
         blockedAhead = c->obsBlocked;
         if (blockedAhead) { want = fmaxf(want, top + 20); static unsigned tl; if (tl++ < 20) H->log("heli: %s - something tall ahead (top %.0f): climbing to %.0f", vehicle_name(v), top, want); }
@@ -541,6 +544,15 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
     if (firing) tiltWant = fmaxf(-0.7f, fminf(0.3f, atan2f(aim[1] - p[1], fmaxf(1, dist))));   // nose at it (the full angle: x0.8 aimed short)
     if (groundRun) { if (t < c->breakUntil) tiltWant = -0.1f; else if (dist > 180) tiltWant = fminf(tiltWant, -0.35f); }   // (breaking off / still far: flying, not hanging there aiming)
     if (orbit) { float fw = c->vx * sinf(yaw) + c->vz * cosf(yaw); tiltWant = fmaxf(-0.22f, fminf(0.05f, (fw - 12) * 0.03f)); }   // (about 12 m/s round the circle)
+    // A distant air target at our height gives a level firing solution
+    // even when stationary. Close the distance first, then use gun pitch.
+    int transit=t-h->startAt>=5000 && c->gndHit && !blockedAhead && !detour && !orbit &&
+                !covering && !landing && (!firing || airTarget) && !groundRun &&
+                dist>(airTarget?165.f:85.f) && agl>=27 && c->vy>=-4 && fabsf(yawErr)<=.60f;
+    if(transit){
+        float forward=c->vx*sinf(yaw)+c->vz*cosf(yaw);
+        tiltWant=flight_transit(dist,yawErr,forward,tiltWant,agl,c->vy,airTarget);
+    }
     if (fabsf(yawErr) > 1.2f) tiltWant = 0.03f;
     // Settle in both horizontal axes. A turning helicopter can slide sideways while facing the landing point.
     int hover = (detour || dropping || pickup || covering) && dist2d(p, aim) < 85 && t - h->startAt >= 5000;
@@ -564,9 +576,8 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
     int climbFirst = 0;
     if (!landing && p[1] < fmaxf(ground + 20, groundRun ? -1e9f : want - 12)) { tiltWant = 0.02f; climbFirst = t - h->startAt < 20000 && !firing; }
     if (blockedAhead && want > p[1] + 3) tiltWant = 0.05f;   // (no flying into it while climbing over)   // (facing well away: hover and turn first - a transport flew off the map nose-first, yaw err 3.0, 2026-10-29)
-    // Nose down is limited to 15 degrees, and past that it only pulls up (the tester 2026-11-06: "pitch forward enough to crash")
-    // (log 2026-11-07: the flat 15 degree limit held helicopters to 14 m/s all the way across the map) 29 degrees cruising, 40 on an attack run, 15 when low
-    float noseLimit = groundRun && agl >= 18 ? -0.7f : agl >= 25 ? -0.5f : -0.26f;
+    // The steeper limit only applies on a clear transit above the low-altitude band.
+    float noseLimit = groundRun && agl >= 18 ? -0.7f : transit ? -.58f : agl >= 25 ? -0.5f : -0.26f;
     tiltWant = fmaxf(noseLimit, tiltWant);
     if (pitch < noseLimit - 0.08f) tiltWant = 0.05f;
     int holdLevel = t - h->startAt < 5000 || climbFirst || (!landing && p[1] < ground + 20);   // off the pad and until 20 m clear of the ground: straight up and level, no turning
@@ -624,6 +635,8 @@ static void heli_fly(int i, Bot *b, void *v, int team, ULONGLONG t, Heli *h)
     float dy = want - p[1];
     float climbRate = fmaxf(landing && agl<9 ? -1.5f : -4, fminf(8, dy * 0.42f));
     float thr = t - h->startAt < 4000 ? 1 : fmaxf(0, fminf(1, 0.45f + (climbRate - c->vy) * 0.15f));
+    if(transit && !holdLevel && !recovering && pitch<-.42f)
+        thr=fminf(1,thr+.32f*(-pitch-.42f)); // compensate lost lift at higher pitch
     b->fwd = thr;   // EIAThrottle (collective)
     b->heliPilot = 1;
     if (climbFirst) b->fwd = 1;   /* (full collective until clear) */

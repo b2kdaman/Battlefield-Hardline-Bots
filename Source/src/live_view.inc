@@ -128,6 +128,9 @@ static void live_snapshot(void)
             fprintf(f,",\"ground\":%s,\"speed\":%.2f,\"throttle\":%.2f,\"queue\":%s,\"gap\":%.1f",
                 !name_is_air(vehicle_name(vehicle)) && !is_boat_name(vehicle_name(vehicle))?"true":"false",
                 isfinite(driver->speed)?driver->speed:0,isfinite(b->fwd)?b->fwd:0,driver->queueing?"true":"false",driver->queueGap);
+            if(driver->cruiseLimit>0 && isfinite(driver->cruiseLimit))
+                fprintf(f,",\"speedLimit\":%.2f,\"brakeRisk\":%d,\"arcSlow\":%d,\"roadClear\":%.1f",
+                    driver->cruiseLimit,driver->brakeRisk,t<driver->tightUntil,driver->freeC);
         }
         fputs(",\"path\":[", f);
         int points = 0;

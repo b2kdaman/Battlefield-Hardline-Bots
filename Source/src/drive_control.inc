@@ -135,3 +135,45 @@ static int drive_reverse_done(float room, float speed, float distance, float err
     if (turning && fabsf(err)<1.2f) return 1;
     return distance >= (turning ? fminf(7.f,car.turnRadius) : 4.5f);
 }
+
+// While waiting for the main planner, limit both time and distance. A
+// failed route is not permission to keep following a local heading.
+static int drive_roll_allowed(float speed,float goal,float moved,ULONGLONG age)
+{
+    return speed>=0 && speed<=7 && goal>60 && moved<10 && age<2300;
+}
+
+// A short alignment correction can clear a parking bay. Never swap
+// direction at speed, or reverse on a track without rear clearance.
+static int drive_slot_direction(int dir,float ahead,float behind,float speed,
+                                float moved,ULONGLONG age,int tried)
+{
+    if(!dir)return ahead+1.2f>=behind?1:-1;
+    if(speed>1.2f)return dir;
+    float room=dir>0?ahead:behind,other=dir>0?behind:ahead;
+    if(other>2.5f && (room<1.1f || (!tried && age>=1450 && moved<.7f && other>=4)))
+        return -dir;
+    return dir;
+}
+
+// A missed entry beside the bumper can force a full turn even when
+// the driver is already facing the outgoing road. Only one corner at a time.
+static int drive_corner_rejoin(const float *p,const float *corner,const float *exit,
+                               float yaw,float speed)
+{
+    if(speed>4 || dist2d(p,corner)>6 || fabsf(p[1]-corner[1])>1.7f ||
+       dist2d(p,exit)<5 || dist2d(p,exit)>16 || fabsf(p[1]-exit[1])>2.2f)return 0;
+    float miss=wrap_pi(atan2f(corner[0]-p[0],corner[2]-p[2])-yaw);
+    float next=wrap_pi(atan2f(exit[0]-p[0],exit[2]-p[2])-yaw);
+    float lane=wrap_pi(atan2f(exit[0]-corner[0],exit[2]-corner[2])-yaw);
+    return fabsf(miss)>1.1f && fabsf(next)<.46f && fabsf(lane)<.78f;
+}
+
+static int drive_roll_occupied(const float *p,const float *end,const float *q,float margin)
+{
+    if(fabsf(p[1]-q[1])>3.5f)return 0;
+    float dx=end[0]-p[0],dz=end[2]-p[2],len=hypotf(dx,dz);
+    if(len<1)return 1;
+    float x=q[0]-p[0],z=q[2]-p[2],along=(x*dx+z*dz)/len;
+    return along>=0 && along<len+margin && fabsf(x*dz-z*dx)<margin*len;
+}

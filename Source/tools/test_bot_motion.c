@@ -83,6 +83,24 @@ static void test_speed(void)
     assert(drive_bend_limit(pos,nearTurn,3,16,16,&bend,&at) == 4.5f);
     assert(drive_bend_limit(pos,arc,4,16,16,&bend,&at) == 4.5f && at == 4);
     assert(drive_bend_limit(pos,snake,4,16,16,&bend,&at) == 16);
+    float lane[]={0,0,-20,0,0,2,0,0,35},offset[]={2,0,0},proj[3];
+    assert(drive_bend_limit(offset,lane+3,2,15,16,&bend,&at)<10);
+    const float *origin=drive_bend_origin(offset,lane+3,1,.1f,proj);
+    assert(drive_bend_limit(origin,lane+3,2,15,16,&bend,&at)==16);
+    assert(drive_bend_origin(offset,lane+3,1,.8f,proj)==offset);
+    assert(drive_bend_origin(offset,lane,0,0,proj)==offset);
+    lane[6]=25;lane[8]=2;
+    assert(drive_bend_limit(origin,lane+3,2,15,16,&bend,&at)==4.5f);
+    assert(drive_pedal(17.5f,16,1,0,0,0)==0);
+    assert(drive_pedal(21.2f,20,1,0,0,0)==0);
+    assert(drive_pedal(4.4f,3,1,0,1,0)==0);
+    assert(drive_pedal(4.4f,3,1,1,0,0)<0);
+    assert(drive_pedal(14,4,1,0,1,250)<0);
+    assert(drive_pedal(0,0,1,1,0,0)==0);
+    assert(drive_pedal(13,16,0,0,0,110)==1);
+    assert(drive_pedal(15,16,0,0,0,110)==0);
+    assert(drive_pedal(15,16,1,0,0,110)==1);
+    assert(drive_pedal(19,16,1,0,0,0)<0 && drive_pedal(19,16,-1,0,0,100)==0);
     assert(drive_follow_limit(9,10,0) == 0);
     assert(drive_follow_limit(12,16,16) < 16);
     assert(drive_follow_limit(30,16,0) < 16);
@@ -313,12 +331,48 @@ static void test_progress(void)
     assert(exit_score(1,3,0,1,0)>exit_score(1,3,0,0,1));
 }
 
+#include "drive_sample.inc"
+
+static void test_cruise(void)
+{
+    float prev=20;
+    for(int k=0;k<=3100;k++){
+        float s=drive_curve_speed(k*.001f,20);
+        assert(s<=prev+.00001f && s>=2.99f && prev-s<.08f);
+        prev=s;
+    }
+    DriveCruise c={0};
+    assert(drive_cruise_pedal(&c,100,14,16,1,0,0,0)==1);
+    assert(drive_cruise_pedal(&c,150,14,5,1,0,1,50)<0);
+    assert(drive_cruise_pedal(&c,200,12,16,-1,0,0,100)==0);
+    assert(drive_cruise_pedal(&c,250,12,3,0,1,0,150)<0);
+    assert(drive_cruise_pedal(&c,300,1,8,0,0,0,0)==1);
+    assert(drive_cruise_pedal(&c,600,10,16,0,0,0,0)==1);
+    assert(drive_cruise_pedal(&c,625,10,0,1,1,0,0)<0);
+    assert(drive_lane_steer(-1,1,12,.2f,.04f)>.85f);
+    assert(drive_lane_steer(.03f,0,12,.01f,.04f)==.03f);
+    assert(drive_lane_steer(-1,1,1,.2f,.04f)==-1);
+    int side=0;
+    assert(drive_wall_steer(0,0,5,11,9,10,&side,.05f)>0);
+    assert(drive_wall_steer(0,.3f,5,10,9,11,&side,.05f)>0);
+    assert(drive_wall_steer(0,.3f,5,4,3,11,&side,.05f)==-1);
+    assert(drive_wall_steer(0,.3f,14,8,9,11,&side,.05f)==-1);
+    DriveSample sample={0};DriveTotals totals={0};
+    drive_sample(&totals,&sample,100,1,1,1);
+    drive_sample(&totals,&sample,150,1,-1,0);
+    drive_sample(&totals,&sample,200,1,-1,-1);
+    drive_sample(&totals,&sample,600,1,1,1);
+    assert(totals.samples==2 && totals.changes==2 && totals.brakes==1 &&
+           totals.quick==1 && totals.flips==1 && totals.steering==2);
+}
+
 int main(void)
 {
     test_progress();
     test_seat();
     test_ride();
     test_speed();
+    test_cruise();
     test_sharing();
     test_navigation();
     puts("Seat targeting, pickup, speed, team routes, clearance and navigation tests passed");

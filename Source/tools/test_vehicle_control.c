@@ -174,9 +174,32 @@ static void bypass(void)
         assert(!bypass_blocked(j?b.path+3*j-3:pos,b.path+3*j,block,4));
 }
 
+static void test_departures(void)
+{
+    assert(drive_roll_allowed(4,100,2,600));
+    assert(!drive_roll_allowed(8,100,2,600));
+    assert(!drive_roll_allowed(4,55,2,600));
+    assert(!drive_roll_allowed(4,100,10,600));
+    assert(!drive_roll_allowed(4,100,1,2300));
+    assert(drive_slot_direction(1,3,6,0,.2f,1500,0)==-1);
+    assert(drive_slot_direction(1,3,6,0,.2f,1500,1)==1);
+    assert(drive_slot_direction(1,3,2,0,.2f,1500,0)==1);
+    assert(drive_slot_direction(1,3,6,3,.2f,1500,0)==1);
+    float p[]={0,0,0},side[]={4,0,-1},next[]={1,0,10};
+    assert(drive_corner_rejoin(p,side,next,0,2));
+    assert(!drive_corner_rejoin(p,side,next,0,6));
+    assert(!drive_corner_rejoin(p,side,next,1.6f,1));
+    assert(drive_roll_occupied(p,next,(float[]){1,0,6},2));
+    assert(!drive_roll_occupied(p,next,(float[]){1,0,-6},2));
+    assert(!drive_roll_occupied(p,next,(float[]){5,0,6},2));
+    assert(!drive_roll_occupied(p,next,(float[]){1,6,6},2));
+    next[1]=5;
+    assert(!drive_corner_rejoin(p,side,next,0,2));
+}
+
 int main(void)
 {
-    shared_roads(); handling(); test_traffic(); detours(); bypass();
+    test_departures(); shared_roads(); handling(); test_traffic(); detours(); bypass();
     puts("Vehicle handling, deck clearance, traffic, route isolation and bypass tests passed");
     return 0;
 }

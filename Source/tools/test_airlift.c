@@ -58,6 +58,15 @@ int main(void)
     assert(!drop_release_safe(d,pos,6,0,0) && !drop_release_safe(d,pos,0,-6,0));
     terrain=2; assert(!drop_release_safe(d,pos,4,0,0));
     terrain=0; assert(drop_release_safe(d,pos,4,0,0));
+    // Long flights should keep accelerating at the previous cruise speed.
+    assert(flight_transit(450,.14f,21,-.45f,40,0,0)<-.55f);
+    assert(flight_transit(130,0,25,-.45f,40,0,0)>-.1f);
+    assert(flight_transit(300,0,1,0,45,0,1)<-.45f);
+    assert(flight_transit(160,0,1,0,45,0,1)==0);
+    assert(flight_transit(80,0,1,.1f,45,0,0)==.1f);
+    assert(flight_transit(450,0,1,0,20,0,0)==0);
+    assert(flight_transit(450,1,1,0,45,0,0)==0);
+    assert(flight_transit(450,0,1,0,45,-6,0)==0);
     float pitch,roll;
     flight_brake(0,8,0,&pitch,&roll); assert(roll>.1f && fabsf(pitch)<.01f);
     flight_brake(0,0,-10,&pitch,&roll); assert(pitch<-.1f && fabsf(roll)<.01f);

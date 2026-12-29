@@ -117,3 +117,18 @@ static void flight_brake(float yaw,float vx,float vz,float *pitch,float *roll)
     *pitch=fmaxf(-.21f,fminf(.25f,f*.045f));
     *roll=fmaxf(-.18f,fminf(.18f,side*.04f));
 }
+
+// Feed forward the pitch needed to counter forward drag. The observed
+// transport settled near 21 m/s at 0.46 rad. Ease into the old approach
+// at 85 m and reserve braking distance before the hover controller takes over.
+static float flight_transit(float dist,float yawErr,float forward,float base,
+                            float agl,float vy,int pursuing)
+{
+    float room=dist-(pursuing?165.f:85.f);
+    if(room<=0 || agl<27 || vy< -4 || fabsf(yawErr)>.60f)return base;
+    float target=fminf(pursuing?22.f:28.f,sqrtf(49.f+3.4f*room));
+    float desired=.035f*(forward-target)-.0215f*target;
+    float weight=fminf(1,room/40.f)*fminf(1,(agl-27.f)/5.f)*
+                 fminf(1,(.60f-fabsf(yawErr))/.34f);
+    return base+weight*(fmaxf(-.58f,fminf(.22f,desired))-base);
+}
